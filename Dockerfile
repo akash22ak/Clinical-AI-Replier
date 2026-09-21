@@ -1,0 +1,17 @@
+FROM python:3.11-slim
+
+WORKDIR /code
+
+# System deps needed by chromadb/presidio (build tools) and spaCy model download
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt \
+    && python -m spacy download en_core_web_lg
+
+COPY . .
+
+# Default command is overridden per-service in docker-compose.yml
+CMD ["uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8000"]

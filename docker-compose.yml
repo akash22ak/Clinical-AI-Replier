@@ -1,0 +1,53 @@
+version: "3.9"
+
+services:
+  mongo:
+    image: mongo:7
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+  backend:
+    build: .
+    command: uvicorn app.api.main:app --host 0.0.0.0 --port 8000
+    env_file: .env
+    environment:
+      # Inside the Docker network, containers address each other by service
+      # name -- "mongo", not "localhost". This is the one value that must
+      # differ from your host .env; everything else (GEMINI_API_KEY etc.)
+      # is shared via env_file above.
+      MONGODB_URI: mongodb://mongo:27017
+      CHROMA_PERSIST_DIR: /code/chroma_store
+    volumes:
+      - chroma_data:/code/chroma_store
+    ports:
+      - "8000:8000"
+    depends_on:
+      - mongo
+
+  patient-ui:
+    build: .
+    command: streamlit run streamlit_patient.py --server.address 0.0.0.0 --server.port 8501
+    env_file: .env
+    environment:
+      BACKEND_BASE_URL: http://backend:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      - backend
+
+  doctor-ui:
+    build: .
+    command: streamlit run streamlit_doctor.py --server.address 0.0.0.0 --server.port 8502
+    env_file: .env
+    environment:
+      BACKEND_BASE_URL: http://backend:8000
+    ports:
+      - "8502:8502"
+    depends_on:
+      - backend
+
+volumes:
+  mongo_data:
+  chroma_data:
