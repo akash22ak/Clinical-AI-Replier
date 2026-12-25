@@ -16,7 +16,7 @@ is no overlap.
 - Appointments must be booked within clinic hours listed above.
 - Each appointment slot is exactly 1 hour.
 - Patients can reschedule or cancel an existing appointment by messaging the
-  clinic; the system will offer the next available slot.
+  clinic. The system offers a time, and nothing changes until they confirm it.
 - Walk-ins are not accepted; all visits must be booked through the patient
   portal.
 
@@ -37,8 +37,8 @@ Q: What are your clinic timings?
 A: Monday-Saturday 9 AM-5 PM (lunch 12-1 PM), Sunday 9 AM-11 AM.
 
 Q: How do I book an appointment?
-A: Send a message describing when you'd like to come in, and the system
-will confirm the next available slot with Dr. Sharma.
+A: Send a message saying when you would like to come in. The system offers an
+open time with Dr. Sharma, and it is booked once you confirm it.
 
 Q: Can I get a prescription refilled through a message?
 A: You can request a refill through a message, but Dr. Sharma must review

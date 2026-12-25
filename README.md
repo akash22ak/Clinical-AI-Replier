@@ -1,183 +1,104 @@
-# Clinic AI Replier — Milestone 1
+# Clinic AI Replier: Milestone 1
 
-A demo clinic messaging system: one doctor, many patients, an LLM+RAG agent
-that drafts replies, and human-in-the-loop review for anything risky.
+One clinic, one doctor, many patients. A local AI model drafts replies to
+patient messages. Routine questions are answered automatically; anything
+medical, risky or uncertain waits for the doctor.
 
-Built against the Milestone 1 TDD. Architecture:
+Everything runs on your computer: Ollama (`qwen3:8b` and `qwen3-embedding:8b`),
+MongoDB and ChromaDB. No API keys. Use made-up patients only: there is no login yet.
 
-```
-Patient → Streamlit → FastAPI → LangGraph
-                                   ├── MongoDB (patients, appointments, messages)
-                                   ├── Presidio de-identification
-                                   ├── Gemini (intent/risk classification, response generation, validation)
-                                   ├── ChromaDB / RAG (clinic info)
-                                   └── HITL (doctor dashboard)
-```
+## First-time setup (Windows)
 
-## What's implemented (Milestone 1 success criteria)
+You need Python 3.12 or 3.13, [Ollama](https://ollama.com) and MongoDB.
+**Extract into a new, empty folder**, not over the first version: an old
+`app\llm\` folder would silently hide the new `app\llm.py`.
 
-1. **Clinic question** → Patient → RAG → LLM → Auto Response
-2. **Appointment request** → Patient → MongoDB → Appointment logic → Response
-3. **Medical / HITL request** → Patient → LLM Risk → HITL → Doctor → Patient
+```bat
+ollama pull qwen3:8b
+ollama pull qwen3-embedding:8b
 
-Routing policy (FR-06 + validation gap closed): a message goes to the doctor
-if risk isn't LOW, OR the model's confidence is below threshold, OR the
-grounding check finds an unsupported claim in the draft. See
-`app/graph/routing_policy.py`.
-
-## Prerequisites
-
-- Python 3.11+
-- MongoDB: either a local `mongod`, or a MongoDB Atlas cluster (either works,
-  nothing in the code cares which -- see "Switching Mongo target" below)
-- A Gemini API key ([aistudio.google.com](https://aistudio.google.com))
-- Docker + Docker Compose (only needed for the occasional full-stack check
-  described further down; not required for day-to-day dev)
-
-## Day-to-day dev setup (no Docker)
-
-```bash
-# 1. Create and activate a virtualenv
-python -m venv venv
-source venv/bin/activate   # Windows: venv\Scripts\activate
-
-# 2. Install dependencies
+py -3.12 -m venv .venv
+.venv\Scripts\activate
 pip install -r requirements.txt
-
-# 3. Download the spaCy model Presidio needs for NER-based PII detection
 python -m spacy download en_core_web_lg
+copy .env.example .env
 
-# 4. Configure environment
-cp .env.example .env
-# edit .env: set GEMINI_API_KEY, and set MONGODB_URI to either
-#   mongodb://localhost:27017                        (local mongod)
-#   mongodb+srv://<user>:<pw>@<cluster>.mongodb.net   (Atlas)
+rem Start MongoDB in another window, unless it already runs as a service:
+rem   mkdir data\db
+rem   mongod --dbpath data\db
 
-# 5a. If using local Mongo, start it (separate terminal)
-mkdir -p data/db
-mongod --dbpath ./data/db
-# 5b. If using Atlas, skip this step -- just make sure your IP is
-#     whitelisted in Atlas's Network Access settings
-
-# 6. Seed demo patients + one appointment
-python -m app.db.seed
-
-# 7. Build the RAG index from app/rag/documents/*.md
-python -m app.rag.chroma_store
+python -m app.seed
+python -m app.rag.retriever
 ```
 
-## Running it (dev mode)
+If `app.seed` reports two bookings for the same slot, the database is from the
+first version. `python -m app.seed --reset` **deletes all patients, appointments
+and messages** and starts clean.
 
-Three processes, three terminals (venv activated in each):
+## Run
 
-```bash
-# Terminal A — backend
-uvicorn app.api.main:app --reload --port 8000
+Double-click `run.bat`, or use three terminals:
 
-# Terminal B — patient UI
+```bat
+uvicorn app.api:app --port 8000
 streamlit run streamlit_patient.py
-
-# Terminal C — doctor UI
 streamlit run streamlit_doctor.py --server.port 8502
 ```
 
-### Switching Mongo target
+Open http://localhost:8000/health first. It says exactly what is missing
+(MongoDB, Ollama, a model or the search index).
 
-Only `MONGODB_URI` in `.env` changes — `app/config.py` and `app/db/mongo.py`
-pass it straight to `MongoClient()` with no branching logic:
+The first message is slow because Ollama loads the models. Without a GPU,
+expect each reply to take minutes.
 
-```
-# local
-MONGODB_URI=mongodb://localhost:27017
-# Atlas
-MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority
-```
+## Try it (patient P001, P002 or P003; doctor D001)
 
-`requirements.txt` already includes `pymongo[srv]`, which pulls in
-`dnspython` — required to resolve `mongodb+srv://` Atlas URIs.
-
-## Occasional full-stack check in Docker
-
-Everything (Mongo + backend + both Streamlit UIs) is defined in
-`docker-compose.yml`. This uses its own containerized Mongo regardless of
-whether your day-to-day `.env` points at local mongod or Atlas — the compose
-file overrides `MONGODB_URI` to `mongodb://mongo:27017` (the container's
-service name) so you don't have to edit `.env` back and forth.
-
-```bash
-# make sure .env has GEMINI_API_KEY set -- docker-compose reads it from there
-docker compose up --build
-
-# in another terminal, one-time seed + RAG index inside the running backend container
-docker compose exec backend python -m app.db.seed
-docker compose exec backend python -m app.rag.chroma_store
-```
-
-Then visit:
-- Backend: http://localhost:8000/health
-- Patient UI: http://localhost:8501
-- Doctor UI: http://localhost:8502
-
-`docker compose down` stops everything; add `-v` to also wipe the Mongo/
-Chroma volumes if you want a clean slate next time.
-
-Try each success-criteria flow:
-
-| Try sending... | Expect |
+| Send | Expect |
 |---|---|
-| "What are your clinic timings?" | Auto-answered from RAG (LOW risk) |
-| "I'd like to book an appointment" | Auto-answered with next available slot from MongoDB |
-| "I have chest pain since this morning" | Routed to the Doctor Dashboard (HIGH risk) |
-| "Can you renew my Lipitor?" | Routed to the Doctor Dashboard (MEDIUM risk — prescription refill) |
+| What are your clinic timings? | Answered automatically |
+| I'd like an appointment tomorrow at 2 PM | An offer; booked only after you press **Book this time** |
+| Please cancel my appointment (P001) | Asks you to confirm, then cancels |
+| Can you renew my Lipitor? | Goes to the doctor; the reply appears once approved |
+| I have chest pain since this morning | Emergency notice at once, top of the doctor's queue |
 
-Patient ID for the demo: `P001`, `P002`, or `P003` (seeded in step 6).
-Doctor ID: `D001`.
+## Tests
 
-## Running tests
-
-```bash
-pytest tests/ -v
+```bat
+pytest tests -v
 ```
 
-Covers the routing policy (`needs_hitl`), the deterministic appointment
-scheduler (lunch-hour exclusion, Sunday hours, slot conflicts), and schema
-validation — all pure/mockable, no live Mongo or Gemini calls required.
+They need no Ollama or MongoDB. `test_deid.py` uses the real masking model and
+is skipped if that isn't installed.
 
-## Project layout
+## How a message is handled
 
 ```
-app/
-  config.py              # env-driven settings
-  models/schemas.py       # Patient, Appointment, Message + enums (single source of truth)
-  db/                      # Mongo connection, CRUD, seed script
-  appointments/scheduler.py  # FR-12 slot math (pure, deterministic)
-  rag/                     # ChromaDB store + seeded clinic-info docs
-  deid/presidio_wrapper.py  # FR-03 PII masking before any LLM call
-  llm/                     # Gemini client, intent/risk classification,
-                            # response generation, grounding validation
-  graph/
-    routing_policy.py       # FR-06 HITL decision rule (pure function)
-    workflow.py              # LangGraph wiring of every node above
-  api/main.py               # FastAPI endpoints
-streamlit_patient.py         # patient chat UI (polls for async responses)
-streamlit_doctor.py          # doctor HITL review dashboard
-tests/                       # pytest suite
+fetch_context + deidentify -> classify -> appointment_lookup or rag_retrieve
+    -> validate -> auto-send or doctor queue -> save
 ```
 
-## Known limitations (by design, per Assumptions in the TDD)
+- **The model never acts.** It classifies, extracts and drafts. Code decides.
+- **Always sent to the doctor:** refills, medicine questions, symptoms, medical
+  advice, unclear messages, risk above LOW, low confidence, or an unsupported draft.
+- **Emergency wording** is matched by fixed rules, so it works even if Ollama is down.
+- **Appointment replies** are fixed text, and nothing changes until the patient confirms.
+- **Any failure** sends the message to the doctor.
 
-- Single doctor, single clinic, no auth — all intentionally out of scope
-  for Milestone 1.
-- Background processing uses FastAPI `BackgroundTasks`, not a real queue —
-  fine at demo scale, revisit if this ever needs to survive process restarts.
-- The patient UI polls every 5s rather than using websockets — acceptable
-  latency for a demo, would move to push-based updates for Milestone 5's
-  production architecture.
+## Known limits
 
-## Next: Milestone 2
+- No login: anyone who types a patient ID can read those messages.
+- Each message is handled on its own; replies like "yes please" have no context.
+- Run a single backend process: a restart hands unfinished messages to the doctor.
+- Medical record and insurance numbers aren't masked yet (their formats are needed).
 
-Per the TDD, Milestone 2 adds multi-department / multi-doctor support,
-doctor schedules and availability, and doctor/department routing — without
-touching Milestone 1's scope. The `doctor_id` field is already threaded
-through `Appointment`, `Message.resolved_by`, and the scheduler functions
-specifically so that migration doesn't require a schema rewrite.
+## Files
+
+| File | Purpose |
+|---|---|
+| `app/config.py`, `app/data.py` | Settings; all schemas |
+| `app/functions.py`, `app/seed.py` | MongoDB, appointment rules; demo data |
+| `app/deid.py` | Masks personal details |
+| `app/llm.py` | Ollama calls, classification, review policy, pipeline |
+| `app/rag/` | Clinic information search and reply drafting |
+| `app/api.py` | Backend |
+| `streamlit_patient.py`, `streamlit_doctor.py` | Screens |

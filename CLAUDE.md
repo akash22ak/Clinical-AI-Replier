@@ -1,0 +1,194 @@
+# CLAUDE.md — Clinic AI Replier (Milestone 1)
+
+A demo clinic messaging system: ONE clinic, ONE doctor (`D001`), many patients.
+A patient message goes through a LangGraph pipeline (de-identify → classify →
+retrieve/lookup → draft → validate) and is either auto-answered or routed to a
+doctor for human-in-the-loop (HITL) review. College-level project, built to a
+production-minded standard.
+
+Read first: `docs/reference/Clinic_TDD.pdf` (original spec),
+`docs/REVIEW_FEEDBACK.md` (the review checklist + status of every item),
+`docs/IMPLEMENTATION_NOTES.md` (exact patterns for the tricky parts),
+`docs/reference/llm_gateway_tutorial.ipynb` (gateway concept reference).
+
+## Core principle (never violate)
+The LLM decides *what the patient is saying*; deterministic backend code decides
+*what the system is allowed to do*. The LLM never writes to MongoDB and never
+sends anything to a patient directly. Routing/HITL decisions are pure functions.
+
+## Hard constraints
+- **Free/public tools only.** No paid services or paid API tiers. Before adding
+  ANY dependency, say so and verify it resolves (see "Dependencies").
+- Dev machine is **Windows** (`.venv`, uv or pip). Nothing may require MSVC /
+  a from-source build. Prefer packages with prebuilt Windows wheels.
+- Excluded by the TDD (do not add): Redis, RQ, Celery, Kafka, Kubernetes,
+  Prometheus/Grafana, multiple doctors/departments, external EHR.
+- **Local Ollama only** (user decision, Dec 2026): `qwen3:8b` for chat, `qwen3-embedding:8b`
+  for embeddings. No Groq, Gemini, LiteLLM or Hugging Face, and no cloud fallback.
+- After each development step, give the user a zip of all changed files: they test on
+  another machine.
+- The user wants **few files**: flat modules, not deep packages. Do not create
+  new files/folders unless clearly necessary.
+- Never read, print, edit, or delete `.env`, `data/` (local mongod files), or
+  `chroma_store/`. Use `.env.example` for reference.
+
+## Stack (pinned in requirements.txt — do not "upgrade" casually)
+Python 3.12/3.13 · FastAPI + Uvicorn · Streamlit 1.38 · LangGraph 0.2.34 +
+langgraph-checkpoint-sqlite 2.0.11 · LangChain 0.3.x line · **Ollama** via
+langchain-ollama 0.3.10 (`ChatOllama`, `OllamaEmbeddings`) · ChromaDB 1.x
++ BM25 hybrid (`EnsembleRetriever`, RRF) · Presidio + spaCy `en_core_web_lg` ·
+MongoDB (local `mongod` or Atlas) via pymongo 4.18 (sync **and** async clients)
+· pytest + mongomock.
+
+## Target structure (flat on purpose)
+```
+app/
+  __init__.py
+  config.py          # pydantic-settings; all env vars
+  data.py            # ALL schemas/enums (Patient, Appointment, Message, StatusEvent, MessagePatientView, DoctorRespondIn)
+  functions.py       # Mongo clients (sync+async), CRUD, indexes, appointment scheduler
+  seed.py            # demo data: python -m app.seed
+  deid.py            # Presidio wrapper
+  llm.py             # gateway + intent/risk + validation + routing policy + LangGraph graph + run_workflow
+  api.py             # FastAPI app (async routes, lifespan)
+  rag/
+    __init__.py
+    retriever.py     # chunking, Chroma build, BM25+dense hybrid retrieval
+    generator.py     # structured draft-response generation
+    rag_pipeline.py  # retriever + generator in one call
+    documents/clinic_info.md
+streamlit_patient.py
+streamlit_doctor.py
+run.bat              # Windows launcher — update for new module paths
+tests/               # data, functions, llm, api + screens, deid (deid needs the spaCy model)
+```
+The first version's package folders (`app/llm/`, `app/api/`, ...) must not come back:
+see gotcha #1.
+
+## Commands
+```
+uv pip install -r requirements.txt
+python -m spacy download en_core_web_lg
+mongod --dbpath ./data/db                       # or point MONGODB_URI at Atlas
+python -m app.seed
+python -m app.rag.retriever                     # (re)build Chroma index
+uvicorn app.api:app --reload --port 8000
+streamlit run streamlit_patient.py
+streamlit run streamlit_doctor.py --server.port 8502
+pytest tests/ -v
+```
+Health check: `GET http://localhost:8000/health`.
+
+## Pipeline (LangGraph)
+```
+fetch_context ┐
+              ├─> classify_intent_risk ─> route ─┬─> appointment_lookup ─┐
+deidentify   ┘                                    └─> rag_retrieve ───────┤
+                                                                          v
+                          validate ─> route ─┬─> auto_finalize ─┐
+                                             └─> hitl_queue ────┴─> persist -> END
+```
+- `fetch_context` ∥ `deidentify` run in parallel (independent, always both needed).
+- Do **NOT** parallelize `classify` with `rag_retrieve`: the appointment path
+  uses a *different* RAG query, so the result would be wasted on scheduling
+  intents. (Decision made with the user.)
+- `invoke_structured` retries once at a higher temperature. No node RetryPolicy: LLM
+  failures are caught inside the nodes and become "a human reviews it".
+- State holds masked text only (it is written to the checkpoint file). The raw text is
+  read from Mongo inside `node_deidentify`.
+- Appointment replies are fixed text plus an `AppointmentProposal`. Bookings change only in
+  `answer_proposal`, after the patient confirms. A unique partial index blocks double booking.
+- Checkpointer: durable `SqliteSaver` on `CHECKPOINT_DB_PATH`, `thread_id=message_id`.
+- `run_workflow` wraps `graph.invoke`; on ANY exception a still-`PENDING` message goes to
+  `HITL_PENDING` (error in `hitl_reason`) and it re-raises. Startup does the same for
+  messages interrupted by a restart, so run ONE backend process.
+
+## HITL routing policy — `needs_hitl(...) -> HitlDecision(needs_hitl, reason)`
+Evaluated in this order; first match wins; `reason` is shown to the doctor:
+1. intent is refill, medication question, symptom, medical advice or unknown → HITL always
+2. `risk != LOW`
+3. `risk_confidence < RISK_HITL_MIN_CONFIDENCE` (default 0.7)
+4. `grounded == False`
+
+Emergency wording (`has_red_flag`, a regex on the original text) forces risk to HIGH and
+shows the patient a fixed notice immediately, even if the LLM is down.
+
+## Concurrency model (decided)
+- API routes are `async def` using `AsyncMongoClient`; async DB helpers are
+  prefixed `a` (`aget_patient`, `ainsert_message`, ...).
+- The LangGraph pipeline stays **sync** and is queued with
+  `BackgroundTasks.add_task(run_workflow, ...)` (Starlette threadpools it). It
+  uses the **sync** helpers. Never call sync pymongo from an `async def` route.
+- Startup via `lifespan` (`@asynccontextmanager`), not `@app.on_event`.
+
+## Gotchas learned the hard way (each one burned real time)
+1. **Package vs module shadowing.** If `app/llm/` (package) and `app/llm.py`
+   both exist, Python imports the package and `app.llm.get_primary_model` is
+   "missing" with no error. Delete old dirs when consolidating.
+2. **LangGraph nodes must return a non-empty dict.** `return {}` raises
+   `InvalidUpdateError`. `node_persist` returns `{"persisted": True}`.
+3. **Routing functions must not mutate state.** Only a node's *returned* dict is
+   a write. Compute the HITL decision inside `node_validate` and store
+   `needs_hitl` + `hitl_reason`; `route_after_validate` only reads them.
+4. **`SqliteSaver.from_conn_string()` is a context manager**, not a
+   constructor. Use `sqlite3.connect(path, check_same_thread=False)` →
+   `SqliteSaver(conn)` → `.setup()` → `graph.compile(checkpointer=...)`.
+5. **`update_message` must set the flat `status` AND `$push` to
+   `status_history`** in the same update. Forgetting the `$set` leaves status
+   stuck while history looks right.
+6. **Datetimes:** always `datetime.now(timezone.utc)`; Mongo clients use
+   `tz_aware=True`. Naive-vs-aware compares don't raise — they silently never
+   match (breaks double-booking detection).
+7. **Embedding model and index must match.** Vectors from different models can't be mixed:
+   after changing `OLLAMA_EMBEDDING_MODEL`, rerun `python -m app.rag.retriever` and restart.
+   Qwen3-Embedding needs its instruction prefix on queries only.
+8. **Circular import:** `app/rag/generator.py` imports `invoke_structured`
+   from `app.llm`; `app/llm.py` must import `app.rag.*` only *inside* node
+   functions, never at module top.
+9. **De-identification:** `DATE_TIME` is intentionally NOT masked (dates are
+   needed for scheduling). The *original* patient text is stored unmasked in
+   `message.text`; the doctor already sees it. The real leak risk is the LLM
+   echoing `<PERSON>` in its draft → the generator prompt forbids placeholders
+   and addressing the patient by name.
+10. **Patient API must never leak internals.** `GET /messages/{id}` uses
+    `response_model=list[MessagePatientView]` (no intent/risk/
+    clinical_reasoning/citations/validation).
+11. **Streamlit:** never `time.sleep()` + `st.rerun()` to poll. Use
+    `@st.fragment(run_every="5s")`. Doctor UI: wrap submit in try/except,
+    handle HTTP 409 (already resolved) with a warning + queue refresh, and show
+    ONE queue item at a time (single-item triage), not N widgets.
+12. **qwen3:8b is small and thinks by default.** Keep `reasoning=False`, `num_ctx` set, dates
+    given as a lookup table, and never trust its risk score alone.
+13. **Clinic hours are local time** (`CLINIC_TIMEZONE`); Mongo stores UTC. Convert with
+    `settings.tz`, never treat 9 AM as 09:00 UTC.
+
+## Dependencies — rules
+- Never write `pymongo[srv]` (no such extra). Never pin `langchain-core`.
+- `langchain-ollama` stays at 0.3.x (1.x needs LangChain 1.x).
+- `langgraph-checkpoint-sqlite` stays 2.0.x (3.x needs a newer langgraph).
+- Before changing/adding any pin: `pip install --dry-run -r requirements.txt`
+  must succeed, and check Windows wheel availability on PyPI.
+
+## Code conventions
+- Type hints everywhere; Pydantic models at every boundary (CRUD takes/returns
+  the model and calls `.model_dump()` itself — no mixed dict/model APIs).
+- Docstrings/comments explain **why**, not what. Keep them honest.
+- Fail safe: any LLM/validation failure must degrade to "a human reviews it",
+  never to a crash or a silently wrong auto-reply.
+- Tests are pure logic: monkeypatch/mongomock, **no network, no real LLM calls**.
+  Run `pytest tests/ -v` after every change; don't hand back red tests.
+- Compile-check + smoke-test the graph with mocked LLM calls after touching
+  `llm.py` (cover: auto-send path, prescription→HITL path, exception→HITL path).
+- Make small, reviewable commits (one concern each). Don't reformat unrelated code.
+
+## Env vars (see `.env.example`)
+`MONGODB_URI`, `MONGODB_DB_NAME`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`,
+`OLLAMA_EMBEDDING_MODEL`, `OLLAMA_NUM_CTX`, `OLLAMA_TIMEOUT_SECONDS`,
+`CHROMA_PERSIST_DIR`, `CHECKPOINT_DB_PATH`, `DOCTOR_ID`, `DOCTOR_NAME`,
+`CLINIC_TIMEZONE`, `EMERGENCY_NUMBER`, `BACKEND_BASE_URL`, `RISK_HITL_MIN_CONFIDENCE`.
+
+## Definition of done (Milestone 1)
+Three flows work end to end: (1) clinic question → RAG → auto-reply,
+(2) appointment request → Mongo + scheduler → reply, (3) medical/refill →
+HITL → doctor approves/edits → patient sees it. All items in
+`docs/REVIEW_FEEDBACK.md` are DONE or explicitly deferred; tests green.

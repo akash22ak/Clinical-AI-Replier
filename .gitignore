@@ -1,39 +1,10 @@
-# --- Python Environment & Bytecode ---
+.env
 .venv/
 venv/
-ENV/
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
 .pytest_cache/
-.coverage
-htmlcov/
-
-# --- Environment & Configuration Secrets ---
-.env
-*.local
-*.secrets
-# DO NOT gitignore .env.example (it acts as a blueprint for other developers)
-
-# --- Databases & Persistent Local Storage ---
-# Crucial for your project to prevent committing local medical/vector data
+data/
 chroma_store/
-data/db/
-*.db
-*.sqlite3
-
-# --- Operating System & IDE Artifacts ---
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
-*.suo
-.ntvs
-*.njsproj
-*.sln
-*.swp
-
-# --- Docker ---
-.dockerignore
-# Note: Keep Dockerfile and docker-compose.yml tracked, but ignore active containers/volumes if stored locally
+checkpoints.sqlite*
+graphify-out/
+*.zip

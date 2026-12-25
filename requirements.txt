@@ -5,50 +5,35 @@ pydantic==2.9.2
 pydantic-settings==2.5.2
 email-validator==2.2.0
 python-dotenv==1.0.1
+httpx==0.27.2
+# Windows has no system time zone database; zoneinfo needs this for CLINIC_TIMEZONE.
+tzdata>=2024.1
 
-# --- Database (MongoDB - works for local mongod AND Atlas) ---
-# [srv] pulls in dnspython, required to resolve mongodb+srv:// Atlas URIs.
-# Harmless extra if you're only ever using a local mongodb:// URI.
-pymongo==4.9.1
+# --- Database (local mongod OR Atlas) ---
+# >=4.13 has the native async client. There is no [srv] extra: never write pymongo[srv].
+pymongo==4.18.1
 
-# --- LLM (Gemini) ---
-google-generativeai==0.8.3
-langchain-google-genai==2.0.4
+# --- LLM + embeddings: local Ollama ---
+# 0.3.x is the line that works with langchain-core 0.3; 1.x needs LangChain 1.x.
+langchain-ollama==0.3.10
 
 # --- Orchestration ---
-# langchain-core intentionally NOT pinned here -- it's a shared transitive
-# dependency of langchain, langchain-google-genai and langchain-chroma.
-# Pinning it ourselves is what caused the original resolver conflict
-# (langchain-google-genai==2.0.4 needs langchain-core>=0.3.15,<0.4).
-# Let pip/uv resolve the version that satisfies all three.
+# langchain-core is deliberately NOT pinned (shared transitive dependency).
 langgraph==0.2.34
-# Also not hard-pinned: langchain==0.3.4's own langsmith<0.2.0 constraint
-# conflicts with the newer langchain-core that langchain-chroma (below)
-# requires. >=0.3.4 lets the resolver pick a compatible 0.3.x release.
-langchain>=0.3.4
+langchain>=0.3.4,<0.4
+# Newest release compatible with langgraph 0.2.34.
+langgraph-checkpoint-sqlite==2.0.11
 
-# --- RAG ---
-# chromadb 0.5.x's dependency chroma-hnswlib==0.7.6 has no prebuilt Windows
-# wheel for Python 3.12/3.13, forcing a from-source build that needs MSVC.
-# chromadb's 1.x line rewrote the vector index core and dropped
-# chroma-hnswlib as a runtime dependency -- ships real prebuilt wheels for
-# every platform including Windows. langchain-chroma is bumped alongside it
-# since older langchain-chroma releases pin chromadb<0.7 / <2.0 ranges that
-# don't reach 1.x.
+# --- RAG (Chroma embeddings + BM25 keywords) ---
 chromadb==1.5.9
 langchain-chroma==0.2.6
+langchain-community>=0.3.4,<0.4
+rank_bm25==0.2.2
 
 # --- De-identification ---
 presidio-analyzer==2.2.355
 presidio-anonymizer==2.2.355
-# spacy==3.7.6 pulled in thinc==8.2.x -> blis==0.7.11, whose sdist build
-# breaks on Windows with recent Cython/numpy combos ("NumPy Cython headers
-# require Cython 3.0.0 or newer") -- a known upstream packaging bug in that
-# blis line, unrelated to whether MSVC Build Tools are installed. spacy
-# 3.8.x pulls thinc>=8.3.12 -> blis>=1.3.0, which was rewritten for Cython 3
-# and ships prebuilt wheels for Windows cp310 through cp314 -- no compile
-# step at all. presidio-analyzer only requires spacy<4.0,>=3.4.4, so this
-# bump is safe.
+# 3.8.x has prebuilt Windows wheels all the way down; 3.7.x needs a compiler.
 spacy==3.8.16
 
 # --- Frontend ---
@@ -57,5 +42,4 @@ requests==2.32.3
 
 # --- Testing ---
 pytest==8.3.3
-pytest-mock==3.14.0
 mongomock==4.3.0

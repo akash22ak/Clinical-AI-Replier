@@ -1,0 +1,12 @@
+.env
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.git/
+data/
+chroma_store/
+checkpoints.sqlite*
+graphify-out/
+*.zip
+*.pdf

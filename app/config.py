@@ -1,37 +1,51 @@
 """
-Centralized app configuration.
-Everything reads from environment variables via .env -- no hardcoded secrets.
+Centralized app configuration. Everything is read from environment variables /
+.env, so moving to another machine or model never needs a code change.
 """
 from functools import lru_cache
+from zoneinfo import ZoneInfo
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    # MongoDB (local mongod)
+    # MongoDB (local mongod OR Atlas -- only the URI differs)
     mongodb_uri: str = "mongodb://localhost:27017"
     mongodb_db_name: str = "clinic_ai_replier"
 
-    # Gemini
-    gemini_api_key: str = ""
-    gemini_model: str = "gemini-1.5-pro"
+    # Ollama serves both the chat model and the embedding model locally
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen3:8b"
+    ollama_embedding_model: str = "qwen3-embedding:8b"
+    # Ollama's default context is small and it truncates silently when exceeded.
+    ollama_num_ctx: int = 8192
+    # Generous: the first call also loads the model, and CPU-only is slow.
+    ollama_timeout_seconds: float = 300.0
 
-    # ChromaDB
+    # RAG + durable LangGraph checkpoints
     chroma_persist_dir: str = "./chroma_store"
+    checkpoint_db_path: str = "./checkpoints.sqlite"
+
+    # Clinic
+    doctor_id: str = "D001"
+    doctor_name: str = "Dr. Sharma"
+    clinic_timezone: str = "Asia/Kolkata"
+    emergency_number: str = "112"
 
     # App
-    backend_host: str = "0.0.0.0"
-    backend_port: int = 8000
     backend_base_url: str = "http://localhost:8000"
 
-    # Routing policy (FR-06 + risk policy)
-    # Route to HITL if risk != LOW, OR confidence < this threshold,
-    # OR the response-validation step finds the draft isn't grounded in context.
+    # HITL routing policy
     risk_hitl_min_confidence: float = 0.7
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.clinic_timezone)
+
 
 @lru_cache
 def get_settings() -> Settings:
-    """Cached singleton so we don't re-parse .env on every import."""
+    """Cached singleton so .env is parsed once per process."""
     return Settings()

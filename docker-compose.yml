@@ -1,26 +1,22 @@
-version: "3.9"
-
+# Optional. Ollama stays on the host so it can use the GPU.
 services:
   mongo:
     image: mongo:7
-    ports:
-      - "27017:27017"
     volumes:
       - mongo_data:/data/db
 
   backend:
     build: .
-    command: uvicorn app.api.main:app --host 0.0.0.0 --port 8000
     env_file: .env
     environment:
-      # Inside the Docker network, containers address each other by service
-      # name -- "mongo", not "localhost". This is the one value that must
-      # differ from your host .env; everything else (GEMINI_API_KEY etc.)
-      # is shared via env_file above.
       MONGODB_URI: mongodb://mongo:27017
-      CHROMA_PERSIST_DIR: /code/chroma_store
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      CHROMA_PERSIST_DIR: /state/chroma_store
+      CHECKPOINT_DB_PATH: /state/checkpoints.sqlite
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
-      - chroma_data:/code/chroma_store
+      - app_state:/state
     ports:
       - "8000:8000"
     depends_on:
@@ -50,4 +46,4 @@ services:
 
 volumes:
   mongo_data:
-  chroma_data:
+  app_state:
