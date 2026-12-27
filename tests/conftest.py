@@ -2,14 +2,27 @@
 import mongomock
 import pytest
 
-from app import functions
+from app import functions, seed
 from app.config import get_settings
-from app.data import Patient
+
+
+class AsyncClient:
+    """The few async methods the API uses, on top of a mongomock client."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def __getitem__(self, database):
+        client = self.client
+
+        class Database:
+            def __getitem__(self, name):
+                return AsyncCollection(client[database][name])
+
+        return Database()
 
 
 class AsyncCollection:
-    """The few async methods the API uses, on top of a mongomock collection."""
-
     def __init__(self, col):
         self.col = col
 
@@ -47,7 +60,7 @@ def settings(monkeypatch):
     # Pin the values tests rely on, whatever the developer's .env says.
     s = get_settings()
     for name, value in {
-        "clinic_timezone": "Asia/Kolkata", "doctor_id": "D001", "doctor_name": "Dr. Sharma",
+        "clinic_timezone": "Asia/Kolkata", "mongodb_db_name": "test",
         "risk_hitl_min_confidence": 0.7, "emergency_number": "112",
     }.items():
         monkeypatch.setattr(s, name, value)
@@ -55,11 +68,11 @@ def settings(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def db(monkeypatch):
-    database = mongomock.MongoClient(tz_aware=True)["test"]
-    monkeypatch.setattr(functions, "_col", lambda name: database[name])
-    monkeypatch.setattr(functions, "_acol", lambda name: AsyncCollection(database[name]))
-    functions.ensure_indexes()
-    functions.upsert_patient(Patient(patient_id="P001", name="John Doe", dob="1995-04-10"))
-    functions.upsert_patient(Patient(patient_id="P002", name="Priya Nair", dob="1988-11-02"))
-    return database
+def db(monkeypatch, settings):  # settings first: it pins the database name
+    """The seeded departments, doctors and patients, with no appointments."""
+    client = mongomock.MongoClient(tz_aware=True)
+    monkeypatch.setattr(functions, "get_client", lambda: client)
+    monkeypatch.setattr(functions, "get_async_client", lambda: AsyncClient(client))
+    seed.seed()
+    client["test"]["appointments"].delete_many({})
+    return client["test"]

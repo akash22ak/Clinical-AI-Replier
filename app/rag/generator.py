@@ -4,15 +4,14 @@ proposes text; backend code decides whether it is sent.
 """
 from pydantic import BaseModel, Field
 
-from app.config import get_settings
 from app.llm import invoke_structured
 
 SYSTEM_PROMPT = """You draft replies from a clinic to a patient's message.
 
 - Use ONLY the clinic information provided. Never invent hours, policies or medical facts.
-- If it doesn't answer the question, say so and offer that {doctor} will follow up.
+- If it doesn't answer the question, say so and offer that the clinic will follow up.
 - Never give a diagnosis, dose or treatment. If clinical judgment is needed, acknowledge
-  the message and say {doctor} will review it.
+  the message and say a doctor will review it.
 - Never say an appointment was booked, moved or cancelled.
 - Do not address the patient by name, and never write placeholders such as <PERSON>.
 - Be warm, professional and brief: one to four sentences.
@@ -29,7 +28,7 @@ def generate_response(text: str, intent: str, context_chunks: list[str]) -> Draf
     context = "\n---\n".join(context_chunks) or "(none)"
     result = invoke_structured(
         DraftResult,
-        SYSTEM_PROMPT.format(doctor=get_settings().doctor_name),
+        SYSTEM_PROMPT,
         f"Clinic information:\n{context}\n\nIntent: {intent}\n\nPatient message:\n{text}",
     )
     if not result.draft_response.strip():

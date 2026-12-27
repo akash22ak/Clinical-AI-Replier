@@ -3,7 +3,7 @@ import sqlite3
 import pytest
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from app import deid, functions, llm
+from app import clinic, deid, functions, llm
 from app.data import Intent, Message, MessageStatus, RiskLevel, ValidationResult
 from app.llm import AppointmentRequest, IntentRiskResult, needs_hitl
 from app.rag import generator, rag_pipeline
@@ -59,9 +59,9 @@ def test_red_flag_from_the_original_text_survives_masking(monkeypatch):
     assert llm.classify_intent_risk("I have <PERSON>", red_flag=True).risk == RiskLevel.HIGH
 
 
-def result(intent, risk="LOW", conf=0.95):
+def result(intent, risk="LOW", conf=0.95, department=""):
     return IntentRiskResult(reasoning="r", intent=intent, intent_confidence=conf,
-                            risk=risk, risk_confidence=conf)
+                            risk=risk, risk_confidence=conf, department=department)
 
 
 def test_red_flag_overrides_a_low_score(monkeypatch):
@@ -118,8 +118,8 @@ def run(monkeypatch, tmp_path):
     saver.setup()
     graph = llm.build_graph(saver)
     monkeypatch.setattr(llm, "get_graph", lambda: graph)
-    monkeypatch.setattr(deid, "deidentify", lambda t: deid.DeidResult(
-        anonymized=t.replace("John Doe", "<PERSON>"), original=t))
+    # Like the real one, the fake masks doctors' names too unless they are kept.
+    monkeypatch.setattr(deid, "_mask", lambda t: t.replace("John Doe", "<PERSON>").replace("Rao", "<PERSON>"))
     monkeypatch.setattr(rag_pipeline, "retrieve_clinic_context", lambda q: ["Open 9 to 5"])
 
     def _run(classified, text="hello", **answers):
@@ -131,6 +131,7 @@ def run(monkeypatch, tmp_path):
         }
 
         def fake(schema, system, human):
+            _run.prompts.append((schema, system, human))
             if isinstance(replies[schema], Exception):
                 raise replies[schema]
             return replies[schema]
@@ -146,7 +147,7 @@ def run(monkeypatch, tmp_path):
                 raise
         return functions.get_message(mid)
 
-    _run.conn = conn
+    _run.conn, _run.prompts = conn, []
     return _run
 
 
@@ -168,19 +169,52 @@ def test_emergency_goes_to_doctor_with_a_notice(run):
     assert "112" in m.patient_notice
 
 
-def request(action, day="", at=""):
+def request(action, day="", at="", doctor=""):
     return {AppointmentRequest: AppointmentRequest(
-        reasoning="r", action=action, preferred_date=day, preferred_time=at)}
+        reasoning="r", action=action, preferred_date=day, preferred_time=at, doctor_id=doctor)}
 
 
 def test_booking_request_makes_an_offer_but_books_nothing(run, db):
     m = run(result("SCHEDULING"), replies=request("BOOK"))
     assert m.status == MessageStatus.AUTO_SENT
-    assert m.proposal.action == "BOOK" and m.proposal.start.tzinfo is not None
-    assert "isn't booked yet" in m.final_response
+    assert m.proposal.action == "BOOK" and m.proposal.options[0].start.tzinfo is not None
+    assert "Nothing is booked yet" in m.final_response
     assert db["appointments"].count_documents({}) == 0
-    assert functions.answer_proposal(m.message_id, "P001", True).proposal.status == "CONFIRMED"
+    assert clinic.answer_proposal(m.message_id, "P001", True).proposal.status == "CONFIRMED"
     assert db["appointments"].count_documents({"status": "BOOKED"}) == 1
+
+
+def test_the_named_doctor_reaches_the_llm_and_the_offer(run):
+    m = run(result("SCHEDULING"), text="I am John Doe, I want dr rao", replies=request("BOOK", doctor="D003"))
+    human = next(h for s, _, h in run.prompts if s is AppointmentRequest)
+    assert "Dr. Kavya Rao (D003)" in human and "John Doe" not in human
+    assert [o.doctor_id for o in m.proposal.options] == ["D003"]
+
+
+def test_the_llm_cannot_choose_a_doctor_nobody_named(run):
+    m = run(result("SCHEDULING"), replies=request("BOOK", doctor="D005"))
+    assert "D005" not in [o.doctor_id for o in m.proposal.options]
+    m = run(result("SCHEDULING"), text="from Dr. Rao to Dr. Mehta", replies=request("BOOK", doctor="D004"))
+    assert [o.doctor_id for o in m.proposal.options] == ["D004"]
+
+
+def test_department_decides_whose_queue_it_joins(run):
+    m = run(result("SYMPTOM_ESCALATION", "MEDIUM", department="dermatology"), text="itchy spots")
+    assert (m.department_id, m.assigned_doctor_id, m.assigned_doctor_name) == (
+        "dermatology", "D003", "Dr. Kavya Rao")
+    m = run(result("SYMPTOM_ESCALATION", "MEDIUM", department="dermatology"), text="my knee hurts")
+    assert m.department_id == "orthopedics"  # a clear word beats the model
+    assert any("dermatology: Skin" in s for _, s, _ in run.prompts)
+
+
+def test_an_answered_message_is_nobodys_task(run):
+    assert run(result("CLINIC_INFORMATION")).assigned_doctor_id is None
+
+
+def test_replies_use_live_doctor_records(run):
+    run(result("CLINIC_INFORMATION"))
+    human = next(h for s, _, h in run.prompts if s is DraftResult)
+    assert "Open 9 to 5" in human and "Dr. Neha Kapoor" in human
 
 
 def test_general_appointment_question_uses_clinic_information(run):
@@ -196,14 +230,14 @@ def test_failed_draft_keeps_classification_and_goes_to_doctor(run, schema, inten
 
 
 def test_crash_goes_to_doctor(run, monkeypatch):
-    monkeypatch.setattr(deid, "deidentify", boom)
+    monkeypatch.setattr(deid, "_mask", boom)
     m = run(result("CLINIC_INFORMATION"), crashes=True)
     assert m.status == MessageStatus.HITL_PENDING and "ollama is down" in m.hitl_reason
 
 
 def test_crash_after_sending_does_not_reopen_the_message(run, monkeypatch):
     m = run(result("CLINIC_INFORMATION"))
-    assert functions.fail_to_hitl(m.message_id, "late crash") is False
+    assert clinic.fail_to_hitl(m.message_id, "late crash") is False
     assert functions.get_message(m.message_id).status == MessageStatus.AUTO_SENT
 
 

@@ -10,6 +10,7 @@ need a custom PatternRecognizer once the clinic's ID formats are known.
 """
 from functools import lru_cache
 from threading import Lock
+from typing import Sequence
 
 from pydantic import BaseModel
 
@@ -50,11 +51,24 @@ def _engines() -> tuple:
         return _build_engines()
 
 
-def deidentify(text: str) -> DeidResult:
+def _mask(text: str) -> str:
     analyzer, anonymizer = _engines()
     found = analyzer.analyze(
         text=text, entities=ENTITIES, language="en", score_threshold=MIN_SCORE
     )
-    return DeidResult(
-        anonymized=anonymizer.anonymize(text=text, analyzer_results=found).text, original=text
-    )
+    return anonymizer.anonymize(text=text, analyzer_results=found).text
+
+
+def deidentify(text: str, keep: Sequence[tuple[int, int, str]] = ()) -> DeidResult:
+    """
+    `keep` holds (start, end, replacement) for the clinic's own doctors: they
+    aren't private, and the LLM must know who was asked for. The text around
+    them is masked piece by piece, so a kept name can't be masked by accident.
+    """
+    parts, position = [], 0
+    for start, end, replacement in sorted(keep):
+        parts += [text[position:start], replacement]
+        position = end
+    parts.append(text[position:])
+    masked = [p if i % 2 or not p.strip() else _mask(p) for i, p in enumerate(parts)]
+    return DeidResult(anonymized="".join(masked), original=text)

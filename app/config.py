@@ -26,9 +26,7 @@ class Settings(BaseSettings):
     chroma_persist_dir: str = "./chroma_store"
     checkpoint_db_path: str = "./checkpoints.sqlite"
 
-    # Clinic
-    doctor_id: str = "D001"
-    doctor_name: str = "Dr. Sharma"
+    # Clinic. Departments, doctors and their hours live in MongoDB, not here.
     clinic_timezone: str = "Asia/Kolkata"
     emergency_number: str = "112"
 

@@ -8,3 +8,4 @@ chroma_store/
 checkpoints.sqlite*
 graphify-out/
 *.zip
+CLAUDE.md

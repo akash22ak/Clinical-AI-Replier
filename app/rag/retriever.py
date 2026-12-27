@@ -6,6 +6,7 @@ Rebuild after editing documents/ or changing the embedding model, then restart
 the backend:
     python -m app.rag.retriever
 """
+import hashlib
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -59,6 +60,10 @@ def load_chunks() -> list[Document]:
     ]
 
 
+def _fingerprint(chunks: list[Document]) -> str:
+    return hashlib.sha256("\0".join(c.page_content for c in chunks).encode()).hexdigest()
+
+
 def build_index() -> int:
     """Replace the whole index. Safe to rerun: chunks never accumulate."""
     chunks = load_chunks()
@@ -70,7 +75,8 @@ def build_index() -> int:
     collection = client.create_collection(
         COLLECTION_NAME,
         metadata={"hnsw:space": "cosine",
-                  "embedding_model": get_settings().ollama_embedding_model},
+                  "embedding_model": get_settings().ollama_embedding_model,
+                  "documents": _fingerprint(chunks)},
     )
     collection.add(
         ids=[f"chunk-{i}" for i in range(len(chunks))],
@@ -93,6 +99,8 @@ def index_problem() -> str | None:
         return f"The clinic information index is empty. {fix}"
     if (collection.metadata or {}).get("embedding_model") != get_settings().ollama_embedding_model:
         return f"The index was built with a different embedding model. {fix}"
+    if collection.metadata.get("documents") != _fingerprint(load_chunks()):
+        return f"The clinic documents changed after the index was built. {fix}"
     return None
 
 

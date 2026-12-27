@@ -30,3 +30,10 @@ def test_masks_personal_details():
 ])
 def test_keeps_dates_times_and_doses(text):
     assert deid.deidentify(text).anonymized == text
+
+
+def test_keeps_the_clinics_own_doctors_but_not_the_patient():
+    text = "I am John Doe and I want to see dr rao tomorrow"
+    start = text.index("dr rao")
+    masked = deid.deidentify(text, keep=[(start, start + 6, "Dr. Kavya Rao (D003)")]).anonymized
+    assert "Dr. Kavya Rao (D003)" in masked and "tomorrow" in masked and "John Doe" not in masked

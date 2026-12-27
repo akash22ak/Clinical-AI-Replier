@@ -3,7 +3,7 @@ from pydantic import ValidationError
 
 from app.data import (
     AppointmentAction, AppointmentProposal, DoctorRespondIn, Intent, Message, MessageIn,
-    MessagePatientView, MessageStatus, RiskLevel,
+    MessagePatientView, MessageStatus, OfferOption, PreferenceIn, RiskLevel, utcnow,
 )
 
 
@@ -42,7 +42,13 @@ def test_patient_view_has_no_internal_fields():
 
 def test_patient_does_not_see_an_offer_before_the_doctor_approves():
     m = Message(message_id="M1", patient_id="P001", text="hi", status=MessageStatus.HITL_PENDING,
-                proposal=AppointmentProposal(action=AppointmentAction.CANCEL))
+                proposal=AppointmentProposal(action=AppointmentAction.CANCEL, options=[OfferOption(
+                    doctor_id="D001", doctor_name="Dr. A", start=utcnow(), end=utcnow())]))
     assert MessagePatientView.from_message(m).proposal is None
     m.status = MessageStatus.HITL_RESOLVED
     assert MessagePatientView.from_message(m).proposal is not None
+
+
+def test_a_preference_is_a_doctor_or_a_department_or_neither():
+    assert PreferenceIn().doctor_id is None
+    assert PreferenceIn(department_id="dermatology").department_id == "dermatology"

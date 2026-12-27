@@ -284,3 +284,22 @@ right before `st.rerun()` is wiped by the rerun).
   Streamlit apps. Update module paths from `app.api.main:app` to `app.api:app`.
 - `python -m spacy download en_core_web_lg` is a separate step; Presidio fails
   at first call (not at import) if the model is missing.
+
+---
+
+## Milestone 2 (current code; where older sections differ, this one wins)
+
+- Appointment functions moved from `functions.py` to `app/clinic.py`. `free_slots` makes one
+  query for all doctors and days, then checks each doctor's own hours and leave in memory.
+- **Confirming an offer:** `find_one_and_update` on `proposal.status == PENDING` claims the offer
+  and stores the patient's answer in the same write; then the appointment changes; then the result
+  is stored. If the server stops in between, `Appointment.history.message_id` shows whether the
+  change was made.
+- **Masking around doctor names:** Presidio would mask "Dr. Rao" as a person. `deidentify(text, keep)`
+  splits the text at the names found by `find_doctor_mentions` and masks only the pieces between them.
+  An unknown doctor's name is not kept and not stored in the state, only a yes/no flag.
+- **Live facts are not indexed:** doctors and hours come from `clinic_directory()` at reply time.
+  The index stores a fingerprint of the documents, so `/health` reports an outdated index.
+- **Doctors are stored with `model_dump(mode="json")`**, because BSON has no date-without-time type.
+- **Upgrade:** `migrate_from_milestone_1()` runs at startup and in `app.seed`, and does nothing the
+  second time.

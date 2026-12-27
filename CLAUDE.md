@@ -1,6 +1,6 @@
-# CLAUDE.md — Clinic AI Replier (Milestone 1)
+# CLAUDE.md — Clinic AI Replier (Milestone 2)
 
-A demo clinic messaging system: ONE clinic, ONE doctor (`D001`), many patients.
+A demo clinic messaging system: ONE clinic, several departments and doctors, many patients.
 A patient message goes through a LangGraph pipeline (de-identify → classify →
 retrieve/lookup → draft → validate) and is either auto-answered or routed to a
 doctor for human-in-the-loop (HITL) review. College-level project, built to a
@@ -22,7 +22,7 @@ sends anything to a patient directly. Routing/HITL decisions are pure functions.
 - Dev machine is **Windows** (`.venv`, uv or pip). Nothing may require MSVC /
   a from-source build. Prefer packages with prebuilt Windows wheels.
 - Excluded by the TDD (do not add): Redis, RQ, Celery, Kafka, Kubernetes,
-  Prometheus/Grafana, multiple doctors/departments, external EHR.
+  Prometheus/Grafana, external EHR. (Multiple doctors/departments arrived with Milestone 2.)
 - **Local Ollama only** (user decision, Dec 2026): `qwen3:8b` for chat, `qwen3-embedding:8b`
   for embeddings. No Groq, Gemini, LiteLLM or Hugging Face, and no cloud fallback.
 - After each development step, give the user a zip of all changed files: they test on
@@ -45,8 +45,9 @@ MongoDB (local `mongod` or Atlas) via pymongo 4.18 (sync **and** async clients)
 app/
   __init__.py
   config.py          # pydantic-settings; all env vars
-  data.py            # ALL schemas/enums (Patient, Appointment, Message, StatusEvent, MessagePatientView, DoctorRespondIn)
-  functions.py       # Mongo clients (sync+async), CRUD, indexes, appointment scheduler
+  data.py            # ALL schemas/enums
+  functions.py       # Mongo clients (sync+async), indexes, patients, messages, doctor queue
+  clinic.py          # departments, doctors, schedules, leave, doctor routing, appointments, upgrade from M1
   seed.py            # demo data: python -m app.seed
   deid.py            # Presidio wrapper
   llm.py             # gateway + intent/risk + validation + routing policy + LangGraph graph + run_workflow
@@ -60,7 +61,7 @@ app/
 streamlit_patient.py
 streamlit_doctor.py
 run.bat              # Windows launcher — update for new module paths
-tests/               # data, functions, llm, api + screens, deid (deid needs the spaCy model)
+tests/               # data, functions, clinic, llm, api + screens, deid (deid needs the spaCy model)
 ```
 The first version's package folders (`app/llm/`, `app/api/`, ...) must not come back:
 see gotcha #1.
@@ -96,8 +97,12 @@ deidentify   ┘                                    └─> rag_retrieve ──�
   failures are caught inside the nodes and become "a human reviews it".
 - State holds masked text only (it is written to the checkpoint file). The raw text is
   read from Mongo inside `node_deidentify`.
-- Appointment replies are fixed text plus an `AppointmentProposal`. Bookings change only in
-  `answer_proposal`, after the patient confirms. A unique partial index blocks double booking.
+- Appointment replies are fixed text plus an `AppointmentProposal` (1-3 options). Bookings change
+  only in `clinic.answer_proposal`, after the patient confirms. Unique partial indexes block double
+  booking of a doctor or a patient.
+- The patient's answer and the result are stored in `Message.follow_ups` with times, and each change
+  in `Appointment.history`. The offer goes PENDING -> PROCESSING -> CONFIRMED/FAILED, so a restart
+  halfway can be finished truthfully (`recover_after_restart`).
 - Checkpointer: durable `SqliteSaver` on `CHECKPOINT_DB_PATH`, `thread_id=message_id`.
 - `run_workflow` wraps `graph.invoke`; on ANY exception a still-`PENDING` message goes to
   `HITL_PENDING` (error in `hitl_reason`) and it re-raises. Startup does the same for
@@ -112,6 +117,14 @@ Evaluated in this order; first match wins; `reason` is shown to the doctor:
 
 Emergency wording (`has_red_flag`, a regex on the original text) forces risk to HIGH and
 shows the patient a fixed notice immediately, even if the LLM is down.
+
+## Doctor routing (`clinic.py`, deterministic)
+- Doctor names are found by code in the original text (`find_doctor_mentions`) and kept through
+  masking as "Dr. Kavya Rao (D003)". The LLM can only pick among doctors the patient named.
+- Order: named doctor, needed department (keyword match, else checked LLM value), saved preference,
+  usual doctor, default department. Queue assignment then skips doctors on leave and balances load.
+- `visible_to`: the assigned doctor; HIGH-risk, unclassified and unassigned messages go to everyone.
+- Schedule or leave changes never cancel bookings; conflicts are flagged for a person.
 
 ## Concurrency model (decided)
 - API routes are `async def` using `AsyncMongoClient`; async DB helpers are
@@ -156,7 +169,8 @@ shows the patient a fixed notice immediately, even if the LLM is down.
 11. **Streamlit:** never `time.sleep()` + `st.rerun()` to poll. Use
     `@st.fragment(run_every="5s")`. Doctor UI: wrap submit in try/except,
     handle HTTP 409 (already resolved) with a warning + queue refresh, and show
-    ONE queue item at a time (single-item triage), not N widgets.
+    ONE queue item at a time (single-item triage), not N widgets. Answered messages
+    are read-only expanders in the right-hand column (`GET /doctor/answered`).
 12. **qwen3:8b is small and thinks by default.** Keep `reasoning=False`, `num_ctx` set, dates
     given as a lookup table, and never trust its risk score alone.
 13. **Clinic hours are local time** (`CLINIC_TIMEZONE`); Mongo stores UTC. Convert with
@@ -184,11 +198,13 @@ shows the patient a fixed notice immediately, even if the LLM is down.
 ## Env vars (see `.env.example`)
 `MONGODB_URI`, `MONGODB_DB_NAME`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`,
 `OLLAMA_EMBEDDING_MODEL`, `OLLAMA_NUM_CTX`, `OLLAMA_TIMEOUT_SECONDS`,
-`CHROMA_PERSIST_DIR`, `CHECKPOINT_DB_PATH`, `DOCTOR_ID`, `DOCTOR_NAME`,
+`CHROMA_PERSIST_DIR`, `CHECKPOINT_DB_PATH`,
 `CLINIC_TIMEZONE`, `EMERGENCY_NUMBER`, `BACKEND_BASE_URL`, `RISK_HITL_MIN_CONFIDENCE`.
 
-## Definition of done (Milestone 1)
-Three flows work end to end: (1) clinic question → RAG → auto-reply,
+## Definition of done (Milestone 2)
+The Milestone 1 flows work end to end: (1) clinic question → RAG → auto-reply,
 (2) appointment request → Mongo + scheduler → reply, (3) medical/refill →
-HITL → doctor approves/edits → patient sees it. All items in
+HITL → doctor approves/edits → patient sees it. Plus: each doctor has their own hours,
+leave and queue; patients can ask for a doctor or department, or save a preference; a busy
+doctor leads to an alternative time or colleague; confirmations and declines are stored. All items in
 `docs/REVIEW_FEEDBACK.md` are DONE or explicitly deferred; tests green.

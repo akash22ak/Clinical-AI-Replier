@@ -87,3 +87,12 @@ else is green and the user confirms.
 - Remove the old directories (see CLAUDE.md).
 - Rewrite tests for the new modules (`needs_hitl` now takes `intent` and returns
   `HitlDecision`; scheduler tests must cover the single-query behavior).
+
+## Milestone 1 user feedback (Dec 2026)
+
+- **Store the confirmation exchange.** DONE. Before, only the offer's final state was saved. Now the
+  patient's "Yes, book..." or "No, thanks." and the clinic's result are chat entries with times
+  (`Message.follow_ups`), and each appointment keeps its own history.
+- **Doctor screen: answered messages disappeared.** DONE. Queue on the left, the doctor's answered
+  messages on the right (`GET /doctor/answered`).
+- **Milestone 2: departments and doctors.** DONE. See "Doctor routing" in CLAUDE.md.
