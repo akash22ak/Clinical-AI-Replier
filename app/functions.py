@@ -7,7 +7,7 @@ in a worker thread); the async one (helpers prefixed `a`) serves FastAPI routes
 so a slow query never blocks the event loop.
 """
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Any, Optional
 
@@ -162,6 +162,16 @@ async def aget_messages_for_patient(patient_id: str, limit: int = 50) -> list[Me
     cursor = _acol("messages").find({"patient_id": patient_id}, NO_ID)
     docs = await cursor.sort("created_at", -1).limit(limit).to_list(length=limit)
     return [Message(**d) for d in docs]
+
+
+def get_recent_messages(message: Message, limit: int = 3) -> list[Message]:
+    """The patient's previous messages from the last day, oldest first."""
+    cursor = _col("messages").find({
+        "patient_id": message.patient_id,
+        "message_id": {"$ne": message.message_id},
+        "created_at": {"$lte": message.created_at, "$gte": message.created_at - timedelta(days=1)},
+    }, NO_ID)
+    return [Message(**d) for d in cursor.sort("created_at", -1).limit(limit)][::-1]
 
 
 def queue_order(message: Message) -> tuple[int, datetime]:

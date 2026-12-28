@@ -61,7 +61,8 @@ def settings(monkeypatch):
     s = get_settings()
     for name, value in {
         "clinic_timezone": "Asia/Kolkata", "mongodb_db_name": "test",
-        "risk_hitl_min_confidence": 0.7, "emergency_number": "112",
+        "risk_hitl_min_confidence": 0.7,
+        "intent_hitl_min_confidence": 0.6, "rerank_enabled": True, "emergency_number": "112",
     }.items():
         monkeypatch.setattr(s, name, value)
     return s

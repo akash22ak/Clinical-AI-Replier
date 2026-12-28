@@ -33,8 +33,13 @@ class Settings(BaseSettings):
     # App
     backend_base_url: str = "http://localhost:8000"
 
-    # HITL routing policy
+    # HITL routing policy: below these, a doctor reviews the message.
+    # `python -m app.evaluate` shows what other values would have done.
+    intent_hitl_min_confidence: float = 0.6
     risk_hitl_min_confidence: float = 0.7
+
+    # One more short LLM call per question. Turn off on a slow computer.
+    rerank_enabled: bool = True
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

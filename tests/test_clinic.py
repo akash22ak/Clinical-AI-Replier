@@ -12,7 +12,7 @@ from app import seed
 from app.clinic import AppointmentWish
 from app.data import (
     Appointment, AppointmentAction as Act, AppointmentEvent, DepartmentIn, DoctorIn, Message,
-    MessageStatus, ProposalStatus, TimeOffIn, WeeklySchedule, WorkingHours, utcnow,
+    MessageStatus, ProposalStatus, TimeOffIn,
 )
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -39,11 +39,13 @@ def book(start, doctor="D001", patient="P001"):
 def propose(action, patient="P001", doctors=(), when=None, mentioned=None, **wish):
     return c.propose_appointment_change(patient, AppointmentWish(
         action=action, doctor_ids=list(doctors), mentioned_ids=list(mentioned or doctors),
-        wanted_date=when and when.date(), wanted_time=when and when.time(), **wish))
+        wanted_date=when and when.date(), wanted_time=when and when.time(), **wish))[:2]
 
 
 def offer(action, patient="P001", status=MessageStatus.AUTO_SENT, **wish):
     """A stored message carrying a real offer; returns its id."""
+    if action == Act.BOOK and not wish:
+        wish = {"department_id": "general-medicine"}
     text, proposal = propose(action, patient, **wish)
     m = Message(message_id=f.new_message_id(), patient_id=patient, text="x", status=status,
                 proposal=proposal, final_response=text)
@@ -53,30 +55,46 @@ def offer(action, patient="P001", status=MessageStatus.AUTO_SENT, **wish):
 
 # --- schedules ---------------------------------------------------------------
 
-def test_first_doctor_keeps_the_milestone_1_hours():
-    d = c.get_doctor("D001")
-    assert [s.hour for s, _ in c.slots_for_day(d, MONDAY)] == [9, 10, 11, 13, 14, 15, 16]
-    assert [s.hour for s, _ in c.slots_for_day(d, SUNDAY)] == [9, 10]
-    assert c.format_hours(d.schedule) == "Monday-Saturday 9 AM-12 PM, 1 PM-5 PM; Sunday 9 AM-11 AM"
+SUMMER_DAY, WINTER_DAY = [8, 9, 10, 11, 13, 14, 15, 16], [9, 10, 11, 12, 14, 15, 16, 17]
 
 
-def test_no_seeded_doctor_works_outside_clinic_timings():
+@pytest.mark.parametrize("day,hours", [
+    (date(2026, 9, 30), SUMMER_DAY), (date(2026, 10, 1), WINTER_DAY),   # the last and first days of each
+    (date(2027, 3, 31), WINTER_DAY), (date(2027, 4, 1), SUMMER_DAY),
+    (date(2026, 9, 27), [9, 10]), (date(2026, 10, 4), [10, 11]),        # Sundays
+])
+def test_hours_follow_the_season_every_year_for_every_doctor(day, hours):
     for d in c.list_doctors():
-        for h in d.schedule.hours:
-            assert (9 <= h.start and h.end <= 11) if h.weekday == 6 else \
-                (9 <= h.start and h.end <= 12) or (13 <= h.start and h.end <= 17)
+        assert [s.hour for s, _ in c.slots_for_day(d, day)] == hours
 
 
-def test_invalid_hours_are_rejected():
-    for bad in ([dict(weekday=0, start=12, end=9)], [dict(weekday=7, start=9, end=10)],
-                [dict(weekday=0, start=9, end=12), dict(weekday=0, start=11, end=13)]):
-        with pytest.raises(ValidationError):
-            WeeklySchedule(hours=bad)
+def test_a_search_across_the_season_change_uses_each_days_own_hours():
+    slots = c.free_slots([c.get_doctor("D001")], ist(date(2026, 9, 30), 16), search_days=2)["D001"]
+    assert [s.hour for s, _ in slots] == [16, *WINTER_DAY]
+
+
+def test_timings_text_marks_the_current_season():
+    winter, summer = c.clinic_timings(date(2026, 12, 28)).split("\n"), c.clinic_timings(date(2026, 6, 1)).split("\n")
+    assert winter[0] == ("Current timings (winter, October to March): Monday-Saturday 9 AM-1 PM, 2 PM-6 PM; "
+                         "Sunday 10 AM-12 PM. Lunch break 1 PM-2 PM, not on Sunday.")
+    assert summer[0] == ("Current timings (summer, April to September): Monday-Saturday 8 AM-12 PM, 1 PM-5 PM; "
+                         "Sunday 9 AM-11 AM. Lunch break 12 PM-1 PM, not on Sunday.")
+    assert winter[1].startswith("Not current.") and summer[1].startswith("Not current.")
+
+
+def test_doctors_saved_with_their_own_hours_now_work_the_clinic_hours(db):
+    """Milestone 2 stored weekly hours per doctor."""
+    db["doctors"].update_one({"doctor_id": "D005"}, {"$set": {
+        "schedule": {"hours": [{"weekday": 0, "start": 9, "end": 12}]}}})
+    assert len(c.slots_for_day(c.get_doctor("D005"), MONDAY)) == 8
+
+
+def test_leave_must_end_after_it_starts():
     with pytest.raises(ValidationError):
         TimeOffIn(start_date=date(2026, 9, 8), end_date=date(2026, 9, 7))
 
 
-def test_schedule_change_and_leave_flag_bookings_but_keep_them():
+def test_leave_flags_bookings_but_keeps_them():
     a = book(future())
     assert [x.conflict for x in c.get_doctor_appointments("D001")] == [False]
     d = c.add_time_off("D001", TimeOffIn(start_date=future().date(), end_date=future().date()))
@@ -85,21 +103,20 @@ def test_schedule_change_and_leave_flag_bookings_but_keep_them():
     assert c.get_appointment(a.appointment_id).status == "BOOKED"
     c.delete_time_off("D001", d.time_off[0].time_off_id)
     assert [x.conflict for x in c.get_doctor_appointments("D001")] == [False]
-    c.set_schedule("D001", WeeklySchedule(hours=[WorkingHours(weekday=future().weekday(), start=14, end=15)]))
-    assert [x.conflict for x in c.get_doctor_appointments("D001")] == [True]
+    book(future(hour=19), "D002")  # booked when the hours were different
+    assert [x.conflict for x in c.get_doctor_appointments("D002")] == [True]
 
 
 def test_directory_shows_leave_dates_but_not_the_reason():
     c.add_time_off("D003", TimeOffIn(start_date=future().date(), end_date=future().date(), reason="surgery"))
     text = c.clinic_directory()
-    assert f"Away {future().date()}" in text and "surgery" not in text
+    assert f"On leave {future().date()}" in text and "surgery" not in text
 
 
 def test_past_leave_and_unknown_ids_are_refused():
     with pytest.raises(c.ClinicRuleError):
         c.add_time_off("D001", TimeOffIn(start_date=date(2020, 1, 1), end_date=date(2020, 1, 2)))
-    for call in (lambda: c.get_doctor("D999"), lambda: c.set_schedule("D999", WeeklySchedule()),
-                 lambda: c.delete_time_off("D001", "nope")):
+    for call in (lambda: c.get_doctor("D999"), lambda: c.delete_time_off("D001", "nope")):
         with pytest.raises(c.NotFoundError):
             call()
 
@@ -242,7 +259,7 @@ def test_busy_doctor_offers_own_next_opening_and_a_colleague():
 
 def test_time_outside_all_hours_offers_the_next_opening():
     found, exact = options(day=MONDAY, at=time(20))
-    assert (found, exact) == ([("D001", ist(MONDAY + timedelta(days=1), 9))], False)
+    assert (found, exact) == ([("D001", ist(MONDAY + timedelta(days=1), 8))], False)
 
 
 def test_past_date_is_never_as_requested():
@@ -252,7 +269,7 @@ def test_past_date_is_never_as_requested():
 
 def test_department_request_offers_one_time_per_doctor():
     found, exact = options(("D003", "D004"), day=MONDAY + timedelta(days=1))
-    assert exact and found == [("D003", ist(date(2026, 9, 8), 9)), ("D004", ist(date(2026, 9, 8), 10))]
+    assert exact and found == [("D003", ist(date(2026, 9, 8), 8)), ("D004", ist(date(2026, 9, 8), 8))]
 
 
 def test_doctor_away_for_the_whole_window_is_covered_by_a_colleague():
@@ -262,7 +279,7 @@ def test_doctor_away_for_the_whole_window_is_covered_by_a_colleague():
 
 
 def test_patient_is_not_offered_a_time_they_already_have():
-    assert options(busy=[ist(MONDAY, 9)])[0][0] == ("D001", ist(MONDAY, 10))
+    assert options(busy=[ist(MONDAY, 8)])[0][0] == ("D001", ist(MONDAY, 9))
 
 
 def test_one_query_for_all_doctors_and_days(monkeypatch):
@@ -299,9 +316,41 @@ def test_the_tdd_example():
     assert ("D002", when) in [(o.doctor_id, o.start) for o in p.options]
 
 
+def ask(patient="P001", action=Act.BOOK, **wish):
+    return c.propose_appointment_change(patient, AppointmentWish(action=action, **wish))
+
+
+DEPARTMENT_NAMES = ["General Medicine", "Dermatology", "Orthopedics", "Pediatrics"]
+
+
+@pytest.mark.parametrize("action", [Act.BOOK, Act.RESCHEDULE])  # nothing to move: a new booking
+def test_a_request_without_doctor_or_department_is_asked_who_to_see(action):
+    reply = ask(action=action, wanted_date=future().date())
+    assert reply.proposal is None and reply.choices == DEPARTMENT_NAMES
+    assert reply.text.startswith("Which department or doctor would you like to see?")
+    assert "- Dermatology: Dr. Kavya Rao, Dr. Arjun Mehta" in reply.text
+
+
+def test_a_preference_or_usual_doctor_is_never_assumed():
+    book(future(), "D005")
+    assert ask().proposal is None
+    f.set_patient_preference("P001", "D003", None)
+    assert ask().proposal is None and ask().choices == ["Dr. Kavya Rao", *DEPARTMENT_NAMES]
+    f.set_patient_preference("P001", None, "pediatrics")
+    assert ask().choices == ["Pediatrics", *DEPARTMENT_NAMES[:3]]
+
+
 def test_unknown_doctor_is_explained():
-    text, p = propose(Act.BOOK, unknown_doctor=True)
-    assert text.startswith("I couldn't find that doctor") and p.options
+    reply = ask(unknown_doctor=True)
+    assert reply.text.startswith("I couldn't find that doctor at this clinic. Which department")
+    reply = ask(unknown_doctor=True, department_id="dermatology")
+    assert "couldn't find" in reply.text and reply.proposal.options
+
+
+def test_a_department_without_doctors_is_never_swapped_for_another():
+    c.add_department(DepartmentIn(name="Eye Care"))
+    reply = ask(department_id="eye-care")
+    assert reply.proposal is None and "no doctor in Eye Care" in reply.text and "Eye Care" not in reply.choices
 
 
 def test_reschedule_keeps_or_changes_the_doctor():
@@ -353,7 +402,9 @@ def test_booking_is_made_and_the_whole_exchange_is_stored(db):
     assert m.proposal.status == ProposalStatus.CONFIRMED and m.proposal.chosen == 0
     assert m.proposal.answered_at is not None
     (who, yes), (clinic, done) = said(m)
-    assert who == "PATIENT" and yes.startswith("Yes, book Monday") and "Dr. Kavya Rao" in yes
+    assert who == "PATIENT" and yes == m.proposal.label(m.proposal.options[0])
+    assert yes.startswith("Monday, ") and yes.endswith(" at 10:00 AM with Dr. Kavya Rao")
+    assert f"- {yes} (Dermatology)" in m.final_response  # the same words in the offer
     assert clinic == "CLINIC" and done.startswith("Booked: Monday")
     a = c.get_upcoming_appointments("P001")[0]
     assert (a.doctor_id, a.start) == ("D003", future())
@@ -363,7 +414,7 @@ def test_booking_is_made_and_the_whole_exchange_is_stored(db):
 def test_declining_is_stored_and_changes_nothing(db):
     m = answer(offer(Act.BOOK), accept=False)
     assert m.proposal.status == ProposalStatus.DECLINED and m.proposal.answered_at is not None
-    assert said(m) == [("PATIENT", "No, thanks."), ("CLINIC", "No changes were made.")]
+    assert said(m) == [("PATIENT", "No, thanks"), ("CLINIC", "No changes were made.")]
     assert db["appointments"].count_documents({}) == 0
 
 
@@ -380,7 +431,7 @@ def test_cancel_and_reschedule_change_the_appointment_and_its_history():
     moved = c.get_appointment(a.appointment_id)
     assert (moved.start, moved.doctor_id) == (future(hour=15), "D002")
     m = answer(offer(Act.CANCEL))
-    assert m.follow_ups[0].text.startswith("Yes, cancel Monday")
+    assert m.follow_ups[0].text.startswith("Cancel Monday")
     done = c.get_appointment(a.appointment_id)
     assert done.status == "CANCELLED" and [e.action for e in done.history] == ["RESCHEDULE", "CANCEL"]
 
@@ -465,8 +516,8 @@ def test_milestone_1_messages_are_upgraded(db):
     done = f.get_message("DONE")
     seed.seed()
     assert "with Dr. Sharma" in said(done)[0][1]
-    assert said(done)[0][1].startswith("Yes, book") and said(done)[1] == ("CLINIC", "Booked: some day.")
-    assert said(f.get_message("NO"))[0] == ("PATIENT", "No, thanks.")
+    assert  said(done)[1] == ("CLINIC", "Booked: some day.")
+    assert said(f.get_message("NO"))[0] == ("PATIENT", "No, thanks")
     assert answer("MOVE").proposal.status == ProposalStatus.CONFIRMED  # still usable
     assert c.get_appointment(a.appointment_id).start == slot["start"]
     assert answer("OPEN").proposal.status == ProposalStatus.FAILED     # it moved meanwhile

@@ -8,10 +8,17 @@ from typing import Annotated, Optional
 
 from pydantic import BaseModel, EmailStr, Field, StringConstraints, model_validator
 
+from app.config import get_settings
+
 
 def utcnow() -> datetime:
     """Always timezone-aware: naive and aware datetimes silently never match."""
     return datetime.now(timezone.utc)
+
+
+def format_slot(start: datetime) -> str:
+    local = start.astimezone(get_settings().tz)
+    return f"{local:%A}, {local.day} {local:%B %Y} at {local.hour % 12 or 12}:{local:%M %p}"
 
 
 # --- Enums -------------------------------------------------------------------
@@ -83,34 +90,6 @@ class Department(BaseModel):
     is_default: bool = False
 
 
-class WorkingHours(BaseModel):
-    """
-    One working period. Whole hours only: every appointment is one hour, so all
-    slots line up and a unique index on the start time rules out any overlap.
-    """
-    weekday: int = Field(ge=0, le=6)  # Monday=0 ... Sunday=6
-    start: int = Field(ge=0, le=23)
-    end: int = Field(ge=1, le=24)
-
-    @model_validator(mode="after")
-    def _ordered(self) -> "WorkingHours":
-        if self.start >= self.end:
-            raise ValueError("working hours must end after they start")
-        return self
-
-
-class WeeklySchedule(BaseModel):
-    hours: list[WorkingHours] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _no_overlap(self) -> "WeeklySchedule":
-        self.hours = sorted(self.hours, key=lambda h: (h.weekday, h.start))
-        for a, b in zip(self.hours, self.hours[1:]):
-            if a.weekday == b.weekday and b.start < a.end:
-                raise ValueError("working hours on the same day overlap")
-        return self
-
-
 class TimeOffIn(BaseModel):
     start_date: date
     end_date: date  # inclusive
@@ -132,7 +111,6 @@ class Doctor(BaseModel):
     name: str  # always starts with "Dr. "
     department_id: str
     profile: str = ""
-    schedule: WeeklySchedule = Field(default_factory=WeeklySchedule)
     time_off: list[TimeOff] = Field(default_factory=list)
     active: bool = True
 
@@ -170,7 +148,7 @@ class Appointment(BaseModel):
 
 
 class OfferOption(BaseModel):
-    """One button: a slot to take or, for CANCEL, an appointment to cancel."""
+    """A slot to take or, for CANCEL, an appointment to cancel."""
     doctor_id: str
     doctor_name: str
     start: datetime
@@ -187,6 +165,25 @@ class AppointmentProposal(BaseModel):
     status: ProposalStatus = ProposalStatus.PENDING
     chosen: Optional[int] = None  # index into options
     answered_at: Optional[datetime] = None
+
+    def label(self, option: OfferOption) -> str:
+        """The button text. The chat stores exactly this when the patient presses it."""
+        slot = f"{format_slot(option.start)} with {option.doctor_name}"
+        return f"Cancel {slot}" if self.action == AppointmentAction.CANCEL else slot
+
+
+class AppointmentRequest(BaseModel):
+    """
+    What the patient asked for, kept so that a short next message ("Dermatology",
+    "make it 3 PM instead") can build on it by code instead of by the model.
+    """
+    action: AppointmentAction
+    doctor_ids: list[str] = Field(default_factory=list)
+    department_id: Optional[str] = None
+    date: Optional[str] = None  # YYYY-MM-DD: BSON has no date-without-time type
+    time: Optional[str] = None  # HH:MM
+    # Not empty: the clinic asked "which department or doctor?" and suggested these.
+    choices: list[str] = Field(default_factory=list)
 
 
 # --- Messages ----------------------------------------------------------------
@@ -219,6 +216,8 @@ class Message(BaseModel):
     risk_confidence: Optional[float] = None
     department_id: Optional[str] = None
 
+    # The message as the AI understood it, with the earlier chat filled in.
+    search_query: Optional[str] = None
     draft_response: Optional[str] = None
     clinical_reasoning: Optional[str] = None
     source_citations: list[str] = Field(default_factory=list)
@@ -229,6 +228,7 @@ class Message(BaseModel):
     assigned_doctor_id: Optional[str] = None
     assigned_doctor_name: Optional[str] = None
 
+    appointment_request: Optional[AppointmentRequest] = None
     proposal: Optional[AppointmentProposal] = None
     follow_ups: list[FollowUp] = Field(default_factory=list)
     # Fixed safety text (never LLM-written) shown while a doctor is still reviewing.
@@ -307,6 +307,7 @@ class DoctorAppointmentView(BaseModel):
 class ProposalPatientView(BaseModel):
     action: AppointmentAction
     options: list[OfferOption]
+    labels: list[str]  # the button text for each option
     status: ProposalStatus
 
 
@@ -320,14 +321,20 @@ class MessagePatientView(BaseModel):
     final_response: Optional[str] = None
     patient_notice: Optional[str] = None
     proposal: Optional[ProposalPatientView] = None
+    choices: list[str] = Field(default_factory=list)  # suggested answers to the clinic's question
     follow_ups: list[FollowUp] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
     @classmethod
     def from_message(cls, message: Message) -> "MessagePatientView":
-        view = cls.model_validate(message.model_dump())
-        # An offer the doctor hasn't approved yet is still a draft.
-        if message.status not in (MessageStatus.AUTO_SENT, MessageStatus.HITL_RESOLVED):
-            view.proposal = None
+        view = cls.model_validate(message.model_dump(exclude={"proposal"}))
+        # An offer or question the doctor hasn't approved yet is still a draft.
+        if message.status in (MessageStatus.AUTO_SENT, MessageStatus.HITL_RESOLVED):
+            if p := message.proposal:
+                view.proposal = ProposalPatientView(
+                    action=p.action, options=p.options, status=p.status,
+                    labels=[p.label(o) for o in p.options])
+            if message.appointment_request:
+                view.choices = message.appointment_request.choices
         return view

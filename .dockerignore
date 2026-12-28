@@ -10,3 +10,4 @@ checkpoints.sqlite*
 graphify-out/
 *.zip
 *.pdf
+evaluation_report.md

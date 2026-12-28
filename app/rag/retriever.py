@@ -23,7 +23,7 @@ from app.config import get_settings
 
 DOCUMENTS_DIR = Path(__file__).parent / "documents"
 COLLECTION_NAME = "clinic_info"
-TOP_K = 4
+CANDIDATES = 8  # more than the reply needs: reranking picks from these
 
 
 class QwenEmbeddings(OllamaEmbeddings):
@@ -50,14 +50,27 @@ def _client():
 
 
 def load_chunks() -> list[Document]:
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=500, chunk_overlap=50, separators=["\n# ", "\n\n", "\n", " "]
-    )
-    return [
-        Document(page_content=chunk, metadata={"source": path.name})
-        for path in sorted(DOCUMENTS_DIR.glob("*.md"))
-        for chunk in splitter.split_text(path.read_text(encoding="utf-8"))
-    ]
+    """
+    One passage per topic, so a search hit is a complete answer: each "# "
+    section, and each question in a Q/A section. The title stays in the text
+    (it helps the search) and is what replies cite as their source.
+    """
+    chunks = []
+    for path in sorted(DOCUMENTS_DIR.glob("*.md")):
+        for section in re.split(r"^# ", path.read_text(encoding="utf-8"), flags=re.MULTILINE)[1:]:
+            heading, _, body = section.partition("\n")
+            for title, text in _passages(heading.strip(), body.strip()):
+                chunks.append(Document(
+                    page_content=f"{title}\n{text}", metadata={"source": path.name, "title": title}))
+    return chunks
+
+
+def _passages(heading: str, body: str) -> list[tuple[str, str]]:
+    questions = re.findall(r"^Q:\s*(.+?)\nA:\s*(.+?)(?=\n\s*\nQ:|\Z)", body, re.MULTILINE | re.DOTALL)
+    if questions:
+        return [(" ".join(q.split()), a.strip()) for q, a in questions]
+    parts = RecursiveCharacterTextSplitter(chunk_size=1200, chunk_overlap=100).split_text(body)
+    return [(heading, part) for part in parts]
 
 
 def _fingerprint(chunks: list[Document]) -> str:
@@ -115,13 +128,23 @@ def _get_retriever() -> EnsembleRetriever:
         raise RuntimeError(problem)
     dense = Chroma(
         client=_client(), collection_name=COLLECTION_NAME, embedding_function=_embeddings()
-    ).as_retriever(search_kwargs={"k": TOP_K})
-    sparse = BM25Retriever.from_documents(load_chunks(), preprocess_func=_words, k=TOP_K)
+    ).as_retriever(search_kwargs={"k": CANDIDATES})
+    sparse = BM25Retriever.from_documents(load_chunks(), preprocess_func=_words, k=CANDIDATES)
     return EnsembleRetriever(retrievers=[sparse, dense], weights=[0.5, 0.5])
 
 
-def retrieve_clinic_context(query: str) -> list[str]:
-    return [d.page_content for d in _get_retriever().invoke(query)[:TOP_K]]
+def search(queries: list[str]) -> list[Document]:
+    """
+    Candidates for all wordings of one question, best first. Results are merged
+    by rank (RRF), because scores of different searches can't be compared.
+    """
+    scores: dict[str, float] = {}
+    found: dict[str, Document] = {}
+    for query in dict.fromkeys(q.strip() for q in queries if q.strip()):
+        for rank, doc in enumerate(_get_retriever().invoke(query)):
+            found[doc.page_content] = doc
+            scores[doc.page_content] = scores.get(doc.page_content, 0) + 1 / (60 + rank)
+    return [found[key] for key in sorted(scores, key=scores.get, reverse=True)][:CANDIDATES]
 
 
 if __name__ == "__main__":

@@ -96,3 +96,28 @@ else is green and the user confirms.
 - **Doctor screen: answered messages disappeared.** DONE. Queue on the left, the doctor's answered
   messages on the right (`GET /doctor/answered`).
 - **Milestone 2: departments and doctors.** DONE. See "Doctor routing" in CLAUDE.md.
+
+## Milestone 3: better AI (Dec 2026)
+
+| Item (TDD) | Status |
+|---|---|
+| Query rewriting, using the earlier chat | DONE |
+| Better RAG: one passage per topic, real citations | DONE |
+| Reranking (local LLM, can be turned off) | DONE |
+| Better classification: rules and examples in the prompt, symptom and medicine words | DONE |
+| Confidence thresholds for intent and risk, unanswered questions go to a doctor | DONE |
+| Hallucination checks (code, then LLM) | DONE |
+| Evaluation dataset and report | DONE. Scores with the real models: to be measured by the user |
+
+## Milestone 2 user feedback (Dec 2026)
+
+- **No working hours per doctor.** DONE. Everyone works 9-12 and 2-5 (Sunday 9-11); doctors only enter leave.
+- **The chosen option appears in the chat word for word.** DONE. `AppointmentProposal.label`.
+- **Ask for a department or doctor before booking.** DONE. Fixed code asks, with buttons.
+- **Leave page.** DONE. Heading left, plus button right, pop-up form, applied leave below.
+  Upcoming appointments moved to their own tab.
+
+## Milestone 3 user feedback (Dec 2026)
+
+- **Summer and winter hours.** DONE. Replaces the 9-12 and 2-5 hours above.
+- **Add doctors and departments like leave.** DONE. One shared design for every list that can be added to.

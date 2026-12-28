@@ -11,7 +11,6 @@ from app.config import get_settings
 
 settings = get_settings()
 API = settings.backend_base_url
-BUTTON_VERBS = {"BOOK": "Book", "RESCHEDULE": "Move to", "CANCEL": "Cancel"}
 
 st.set_page_config(page_title="Clinic Patient Portal", page_icon="🏥")
 st.title("🏥 Clinic Patient Portal")
@@ -33,7 +32,7 @@ def local(value: str) -> datetime:
 
 
 def preference_form() -> None:
-    """Used whenever a message doesn't name a doctor or department."""
+    """Suggested first when an appointment request doesn't say who to see."""
     doctors, departments = call("GET", "/doctors"), call("GET", "/departments")
     saved = call("GET", f"/patients/{patient_id}/preference")
     choices = {(None, None): "No preference"}
@@ -48,8 +47,10 @@ def preference_form() -> None:
         call("PUT", f"/patients/{patient_id}/preference",
              json={"doctor_id": picked[0], "department_id": picked[1]})
         st.success("Saved.")
+    if doctors:
+        st.caption(f"All doctors: {doctors[0]['hours']}")
     for d in doctors:
-        st.caption(f"**{d['name']}**, {d['department_name']}: {d['hours']}")
+        st.caption(f"**{d['name']}**, {d['department_name']}: {d['profile']}")
 
 
 if patient_id:
@@ -84,6 +85,14 @@ def answer_offer(message_id: str, accept: bool, option: int = 0) -> None:
         st.session_state["offer_error"] = f"Could not send your answer: {e}"
 
 
+def send_choice(text: str) -> None:
+    """A suggested answer is sent as the patient's own message, word for word."""
+    try:
+        call("POST", "/messages", json={"patient_id": patient_id, "text": text})
+    except requests.RequestException as e:
+        st.session_state["offer_error"] = f"Could not send your answer: {e}"
+
+
 def status_label(m: dict) -> str:
     doctor = m.get("assigned_doctor_name") or "a doctor"
     return {
@@ -99,13 +108,9 @@ def show_offer(message_id: str, offer: dict) -> None:
         st.caption("⏳ Working on it...")
     if offer["status"] != "PENDING":
         return
-    for i, o in enumerate(offer["options"]):
-        start = local(o["start"])
-        st.button(
-            f"{BUTTON_VERBS[offer['action']]} {start:%a} {start.day} {start:%b}, "
-            f"{start.hour % 12 or 12}:{start:%M %p} · {o['doctor_name']}",
-            key=f"yes_{message_id}_{i}", type="primary",
-            on_click=answer_offer, args=(message_id, True, i))
+    for i, label in enumerate(offer["labels"]):
+        st.button(label, key=f"yes_{message_id}_{i}", type="primary",
+                  on_click=answer_offer, args=(message_id, True, i))
     st.button("No, thanks", key=f"no_{message_id}", on_click=answer_offer, args=(message_id, False))
 
 
@@ -119,7 +124,7 @@ def history() -> None:
     except requests.RequestException as e:
         st.error(f"Could not load messages: {e}")
         return
-    for m in messages:
+    for position, m in enumerate(messages):  # newest first
         with st.chat_message("user"):
             st.text(m["text"])
             st.caption(f"{local(m['created_at']):%d %b, %H:%M}")
@@ -130,6 +135,10 @@ def history() -> None:
             st.write(m.get("final_response") or "_Waiting for a response..._")
             if m.get("proposal"):
                 show_offer(m["message_id"], m["proposal"])
+            if position == 0:  # an older question has been answered or dropped
+                for i, choice in enumerate(m["choices"]):
+                    st.button(choice, key=f"choice_{m['message_id']}_{i}",
+                              on_click=send_choice, args=(choice,))
         for f in m["follow_ups"]:
             with st.chat_message("user" if f["sender"] == "PATIENT" else "assistant"):
                 st.text(f["text"])

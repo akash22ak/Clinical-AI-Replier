@@ -30,7 +30,6 @@ from app.data import (
     PreferenceIn,
     ProposalReplyIn,
     TimeOffIn,
-    WeeklySchedule,
 )
 from app.functions import (
     aget_answered_messages,
@@ -63,7 +62,7 @@ async def lifespan(app: FastAPI):
     await get_async_client().close()
 
 
-app = FastAPI(title="Clinic AI Replier - Milestone 2", lifespan=lifespan)
+app = FastAPI(title="Clinic AI Replier - Milestone 3", lifespan=lifespan)
 
 
 @app.exception_handler(clinic.NotFoundError)
@@ -106,7 +105,7 @@ async def health() -> dict:
     checks = await run_in_threadpool(_check_dependencies)
     ok = all(value == "ok" for value in checks.values())
     # The version shows at a glance whether an old backend is still running.
-    return {"status": "ok" if ok else "degraded", "version": "milestone 2", "checks": checks}
+    return {"status": "ok" if ok else "degraded", "version": "milestone 3.2", "checks": checks}
 
 
 async def _require_patient(patient_id: str) -> None:
@@ -185,8 +184,8 @@ async def doctor_respond(message_id: str, payload: DoctorRespondIn) -> Message:
         "edited": edited,
     }
     if edited:
-        # Edited text may contradict the offer, so don't leave a Confirm button.
-        updates["proposal"] = None
+        # Edited text may contradict the offer or question, so remove its buttons.
+        updates |= {"proposal": None, "appointment_request": None}
     if not await aupdate_message(
         message_id, updates,
         new_status=MessageStatus.HITL_RESOLVED, expected_status=MessageStatus.HITL_PENDING,
@@ -195,7 +194,7 @@ async def doctor_respond(message_id: str, payload: DoctorRespondIn) -> Message:
     return await aget_message(message_id)
 
 
-# --- Clinic setup: departments, doctors, schedules ---------------------------
+# --- Clinic setup: departments, doctors, leave ------------------------------
 
 @app.get("/departments")
 async def departments() -> list[Department]:
@@ -215,7 +214,7 @@ async def doctors() -> list[DoctorPublicView]:
 
 @app.get("/doctors/all")
 async def all_doctors() -> list[Doctor]:
-    """For staff: everyone, with schedules and leave."""
+    """For staff: everyone, with their leave."""
     return await run_in_threadpool(clinic.list_doctors, True)
 
 
@@ -232,11 +231,6 @@ async def edit_doctor(doctor_id: str, payload: DoctorIn) -> Doctor:
 @app.put("/doctors/{doctor_id}/active/{active}")
 async def activate_doctor(doctor_id: str, active: bool) -> Doctor:
     return await run_in_threadpool(clinic.set_doctor_active, doctor_id, active)
-
-
-@app.put("/doctors/{doctor_id}/schedule")
-async def edit_schedule(doctor_id: str, payload: WeeklySchedule) -> Doctor:
-    return await run_in_threadpool(clinic.set_schedule, doctor_id, payload)
 
 
 @app.post("/doctors/{doctor_id}/time-off")

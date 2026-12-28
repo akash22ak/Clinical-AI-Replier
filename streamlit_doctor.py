@@ -3,9 +3,8 @@ Doctor and clinic staff dashboard:
     streamlit run streamlit_doctor.py --server.port 8502
 
 Tabs: messages (left: the queue, one at a time, most urgent first; right: what
-this doctor already answered), the doctor's schedule and leave, and clinic setup.
+this doctor already answered), appointments, leave, doctors and departments.
 """
-import re
 from datetime import date, datetime
 
 import requests
@@ -15,7 +14,6 @@ from app.config import get_settings
 
 settings = get_settings()
 API = settings.backend_base_url
-DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 st.set_page_config(page_title="Doctor Dashboard", page_icon="👩‍⚕️", layout="wide")
 st.title("👩‍⚕️ Doctor Dashboard")
@@ -24,8 +22,10 @@ st.markdown("<style>[data-testid='stText'] * {white-space: pre-wrap; overflow-wr
             "font-family: inherit}</style>", unsafe_allow_html=True)
 
 # Set before a rerun, shown after it: anything drawn just before is wiped.
-if flash := st.session_state.pop("flash", None):
-    getattr(st, flash[0])(flash[1])
+# The container is always there, or the page below would shift and the tabs would reset.
+with st.container():
+    if flash := st.session_state.pop("flash", None):
+        getattr(st, flash[0])(flash[1])
 
 
 def call(method: str, path: str, **kwargs):
@@ -55,6 +55,30 @@ def save(done: str, method: str, path: str, **kwargs) -> None:
         return
     st.session_state["flash"] = ("success", done)
     st.rerun()
+
+
+# --- Lists: every page where something can be added looks the same ------------
+
+def list_header(title: str, add_help: str, dialog) -> None:
+    """Heading on the left, a plus button on the right that opens the pop-up."""
+    heading, add = st.columns([12, 1], vertical_alignment="center")
+    heading.subheader(title)
+    if add.button("➕", key=f"add_{title}", help=add_help):
+        dialog()
+
+
+def list_item(title: str, detail: str = "", **buttons: str) -> str | None:
+    """One row; buttons are given as key=label. Returns the key of the one pressed."""
+    pressed = None
+    with st.container(border=True):
+        left, *right = st.columns([12, *[2] * len(buttons)], vertical_alignment="center")
+        left.markdown(title)
+        if detail:
+            left.text(detail)
+        for column, (key, label) in zip(right, buttons.items()):
+            if column.button(label, key=key, use_container_width=True):
+                pressed = key
+    return pressed
 
 
 # --- Review queue ------------------------------------------------------------
@@ -119,6 +143,8 @@ def queue_section() -> None:
             st.caption("The patient has already been shown the emergency notice.")
 
         with st.expander("AI's internal reasoning (never shown to the patient)"):
+            if m.get("search_query"):
+                st.text(f"Understood as: {m['search_query']}")
             st.text(m.get("clinical_reasoning") or "(none)")
             if m.get("source_citations"):
                 st.caption("Sources: " + ", ".join(m["source_citations"]))
@@ -171,105 +197,114 @@ def messages_tab() -> None:
         answered_section()
 
 
-# --- Schedule and leave ------------------------------------------------------
+# --- Appointments and leave --------------------------------------------------
 
-def hours_to_text(schedule: dict, day: int) -> str:
-    return ", ".join(f"{h['start']}-{h['end']}" for h in schedule["hours"] if h["weekday"] == day)
-
-
-def text_to_hours(day: int, text: str) -> list[dict]:
-    periods = []
-    for part in filter(None, (p.strip() for p in text.split(","))):
-        m = re.fullmatch(r"(\d{1,2})(?::00)?\s*-\s*(\d{1,2})(?::00)?", part)
-        if not m:
-            raise ValueError(f"{DAYS[day]}: \"{part}\" is not a time range. Use whole hours, like 9-12.")
-        periods.append({"weekday": day, "start": int(m[1]), "end": int(m[2])})
-    return periods
-
-
-def schedule_tab() -> None:
+def load_appointments() -> list[dict]:
     try:
-        appointments = call("GET", f"/doctors/{doctor_id}/appointments")
+        return call("GET", f"/doctors/{doctor_id}/appointments")
     except requests.RequestException as e:
         st.error(explain(e))
-        return
+        return []
+
+
+def show_conflicts(appointments: list[dict]) -> None:
     conflicts = [a for a in appointments if a["conflict"]]
     if conflicts:
-        st.error(f"{len(conflicts)} booked appointment(s) no longer fit these hours or leave. "
+        st.error(f"{len(conflicts)} booked appointment(s) fall on leave or outside clinic hours. "
                  "They are still booked: please contact the patients.")
+        for a in conflicts:
+            st.text(f"⚠️ {local(a['start']):%a %d %b %Y, %H:%M}  {a['patient_id']}")
+
+
+def appointments_tab() -> None:
     st.subheader("Upcoming appointments")
-    for a in appointments:
-        start = local(a["start"])
-        st.text(f"{'⚠️ ' if a['conflict'] else ''}{start:%a %d %b %Y, %H:%M}  {a['patient_id']}")
+    appointments = load_appointments()
+    show_conflicts(appointments)
+    fine = [a for a in appointments if not a["conflict"]]
+    for a in fine:
+        st.text(f"{local(a['start']):%a %d %b %Y, %H:%M}  {a['patient_id']}")
     if not appointments:
         st.caption("None.")
 
-    st.subheader("Weekly hours")
-    st.caption("24-hour clock, whole hours, e.g. 9-12, 13-17. Leave a day empty if not working.")
-    with st.form(f"hours_{doctor_id}"):
-        texts = [st.text_input(name, value=hours_to_text(doctor["schedule"], i), key=f"h_{doctor_id}_{i}")
-                 for i, name in enumerate(DAYS)]
-        if st.form_submit_button("Save weekly hours"):
-            try:
-                hours = [h for i, t in enumerate(texts) for h in text_to_hours(i, t)]
-            except ValueError as e:
-                st.error(str(e))
-            else:
-                save("Weekly hours saved.", "PUT", f"/doctors/{doctor_id}/schedule", json={"hours": hours})
 
-    st.subheader("Leave")
-    for t in doctor["time_off"]:
-        left, right = st.columns([3, 1])
-        left.text(f"{t['start_date']} to {t['end_date']}  {t['reason']}")
-        if right.button("Remove", key=f"leave_{t['time_off_id']}"):
-            save("Leave removed.", "DELETE", f"/doctors/{doctor_id}/time-off/{t['time_off_id']}")
-    with st.form(f"leave_{doctor_id}", clear_on_submit=True):
+@st.dialog("Apply for leave")
+def leave_dialog() -> None:
+    with st.form(f"leave_{doctor_id}", border=False):
         first = st.date_input("First day", value=date.today())
-        last = st.date_input("Last day", value=date.today())
-        reason = st.text_input("Reason (never shown to patients)")
-        if st.form_submit_button("Add leave"):
+        last = st.date_input("Last day", value=None, help="Leave empty for a single day")
+        reason = st.text_input("Reason (never shown to patients)", max_chars=200)
+        if st.form_submit_button("Apply", type="primary"):
             save("Leave added.", "POST", f"/doctors/{doctor_id}/time-off",
-                 json={"start_date": str(first), "end_date": str(last), "reason": reason})
+                 json={"start_date": str(first), "end_date": str(last or first), "reason": reason})
 
 
-# --- Clinic setup ------------------------------------------------------------
+def leave_tab() -> None:
+    list_header("Leave", "Apply for leave", leave_dialog)
+    show_conflicts(load_appointments())
+    today = datetime.now(settings.tz).date()
+    current = sorted((t for t in doctor["time_off"] if date.fromisoformat(t["end_date"]) >= today),
+                     key=lambda t: t["start_date"])
+    if not current:
+        st.info("No leave applied.")
+    for t in current:
+        first, last = date.fromisoformat(t["start_date"]), date.fromisoformat(t["end_date"])
+        days = (last - first).days + 1
+        title = (f"**{first:%a %d %b %Y}**" + (f" to **{last:%a %d %b %Y}**" if days > 1 else "")
+                 + f" · {days} day{'s' if days > 1 else ''}")
+        if list_item(title, t["reason"], **{f"leave_{t['time_off_id']}": "Remove"}):
+            save("Leave removed.", "DELETE", f"/doctors/{doctor_id}/time-off/{t['time_off_id']}")
 
-def setup_tab() -> None:
+
+# --- Doctors and departments -------------------------------------------------
+
+def doctor_form(old: dict | None = None) -> None:
     names = {d["department_id"]: d["name"] for d in departments}
-    st.subheader("Doctors")
-    for d in all_doctors:
-        left, right = st.columns([3, 1])
-        left.text(f"{d['doctor_id']}  {d['name']}, {names.get(d['department_id'], '?')}"
-                  f"{'' if d['active'] else '  (inactive)'}")
-        if right.button("Deactivate" if d["active"] else "Activate", key=f"active_{d['doctor_id']}"):
-            save("Saved.", "PUT", f"/doctors/{d['doctor_id']}/active/{str(not d['active']).lower()}")
-
-    by_id = {d["doctor_id"]: d for d in all_doctors}
-    target = st.selectbox("Add or edit a doctor", ["", *by_id],
-                          format_func=lambda i: by_id[i]["name"] if i else "New doctor")
-    old = by_id.get(target, {"name": "", "department_id": next(iter(names), None), "profile": ""})
-    with st.form(f"doctor_form_{target}", clear_on_submit=not target):
+    if not names:
+        st.info("Add a department first.")
+        return
+    old = old or {"doctor_id": "", "name": "", "department_id": next(iter(names)), "profile": ""}
+    with st.form(f"doctor_{old['doctor_id']}", border=False):
         name = st.text_input("Name", value=old["name"], placeholder="e.g. Asha Menon")
         department = st.selectbox("Department", list(names), format_func=names.get,
-                                  index=list(names).index(old["department_id"]) if names else 0)
-        profile = st.text_input("Short profile", value=old["profile"])
-        if not target:
-            st.caption("A new doctor can be booked once their weekly hours are set.")
-        if st.form_submit_button("Save doctor"):
-            save("Doctor saved.", "PUT" if target else "POST", f"/doctors/{target}" if target else "/doctors",
+                                  index=list(names).index(old["department_id"]))
+        profile = st.text_input("Short profile", value=old["profile"], placeholder="e.g. Eye specialist")
+        if st.form_submit_button("Save", type="primary"):
+            method, path = ("PUT", f"/doctors/{old['doctor_id']}") if old["doctor_id"] else ("POST", "/doctors")
+            save("Doctor saved.", method, path,
                  json={"name": name, "department_id": department, "profile": profile})
 
-    st.subheader("Departments")
-    for d in departments:
-        st.text(f"{d['name']}: {d['description']}")
-    with st.form("department_form"):
-        name = st.text_input("New department")
+
+def doctors_tab() -> None:
+    list_header("Doctors", "Add a doctor", st.dialog("Add a doctor")(doctor_form))
+    names = {d["department_id"]: d["name"] for d in departments}
+    for d in all_doctors:
+        i, state = d["doctor_id"], "" if d["active"] else " · inactive"
+        pressed = list_item(
+            f"**{d['name']}** ({i}) · {names.get(d['department_id'], '?')}{state}", d["profile"],
+            **{f"edit_{i}": "Edit", f"active_{i}": "Deactivate" if d["active"] else "Activate"})
+        if pressed == f"edit_{i}":
+            st.dialog("Edit doctor")(doctor_form)(d)
+        elif pressed:
+            save("Saved.", "PUT", f"/doctors/{i}/active/{str(not d['active']).lower()}")
+
+
+@st.dialog("Add a department")
+def department_dialog() -> None:
+    with st.form("department", border=False):
+        name = st.text_input("Name", placeholder="e.g. Eye Care")
         description = st.text_input("What it treats")
         keywords = st.text_input("Words patients use, separated by commas", placeholder="eye, vision, glasses")
-        if st.form_submit_button("Add department"):
+        if st.form_submit_button("Save", type="primary"):
             save("Department added.", "POST", "/departments", json={
                 "name": name, "description": description,
                 "keywords": [k.strip() for k in keywords.split(",") if k.strip()]})
+
+
+def departments_tab() -> None:
+    list_header("Departments", "Add a department", department_dialog)
+    for d in departments:
+        working = [x["name"] for x in active.values() if x["department_id"] == d["department_id"]]
+        list_item(f"**{d['name']}** · {', '.join(working) or 'no doctors yet'}", d["description"])
 
 
 # --- Page --------------------------------------------------------------------
@@ -290,10 +325,8 @@ doctor_id = st.selectbox("Doctor", list(active), format_func=lambda i: f"{active
                          key="doctor_id", on_change=lambda: st.session_state.pop("idx", None))
 doctor = active[doctor_id]
 
-messages, schedule, setup = st.tabs(["Messages", "Schedule and leave", "Clinic setup"])
-with messages:
-    messages_tab()
-with schedule:
-    schedule_tab()
-with setup:
-    setup_tab()
+PAGES = {"Messages": messages_tab, "Appointments": appointments_tab, "Leave": leave_tab,
+         "Doctors": doctors_tab, "Departments": departments_tab}
+for tab, show in zip(st.tabs(list(PAGES)), PAGES.values()):
+    with tab:
+        show()

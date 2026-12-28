@@ -1,5 +1,5 @@
 """
-The clinic itself: departments, doctors, schedules, doctor routing and
+The clinic itself: departments, doctors, leave, doctor routing and
 appointments. All of it is plain, deterministic code over MongoDB.
 
 The LLM never calls anything here. It only says what the patient asked for;
@@ -9,7 +9,7 @@ import difflib
 import re
 from collections import Counter
 from datetime import date, datetime, time, timedelta
-from typing import Iterable, Optional
+from typing import Iterable, NamedTuple, Optional
 
 from pydantic import BaseModel, Field
 from pymongo import ReturnDocument
@@ -36,7 +36,7 @@ from app.data import (
     Sender,
     TimeOff,
     TimeOffIn,
-    WeeklySchedule,
+    format_slot,
     utcnow,
 )
 from app.functions import (
@@ -53,6 +53,24 @@ SEARCH_DAYS = 14
 MAX_OPTIONS = 3
 APPOINTMENT_LENGTH = timedelta(hours=1)
 DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+# The clinic's hours change with the season: one list of (start, end) per day,
+# Monday first. Every doctor works them; only leave differs. Whole hours only:
+# appointments last one hour, so all slots line up and a unique index on the
+# start time rules out any overlap. This is the only place to change them.
+class Season(NamedTuple):
+    name: str
+    months: str
+    week: list[list[tuple[int, int]]]
+
+
+SUMMER = Season("Summer", "April to September", [[(8, 12), (13, 17)]] * 6 + [[(9, 11)]])
+WINTER = Season("Winter", "October to March", [[(9, 13), (14, 18)]] * 6 + [[(10, 12)]])
+
+
+def season_on(day: date) -> Season:
+    return SUMMER if 4 <= day.month <= 9 else WINTER
+
 
 Slot = tuple[datetime, datetime]
 
@@ -183,12 +201,8 @@ def set_doctor_active(doctor_id: str, active: bool) -> Doctor:
     return changed
 
 
-def set_schedule(doctor_id: str, schedule: WeeklySchedule) -> Doctor:
-    return _set_doctor(doctor_id, {"schedule": schedule.model_dump()})
-
-
 def add_time_off(doctor_id: str, payload: TimeOffIn) -> Doctor:
-    if payload.end_date < utcnow().astimezone(get_settings().tz).date():
+    if payload.end_date < _today():
         raise ClinicRuleError("That leave is already over.")
     leave = TimeOff(time_off_id=new_time_off_id(), **payload.model_dump())
     result = _col("doctors").update_one(
@@ -213,30 +227,53 @@ def _hour(h: int) -> str:
     return f"{h % 12 or 12} {'AM' if h % 24 < 12 else 'PM'}"
 
 
-def format_hours(schedule: WeeklySchedule) -> str:
-    """e.g. "Monday-Saturday 9 AM-12 PM, 1 PM-5 PM; Sunday 9 AM-11 AM"."""
-    by_day = {day: ", ".join(f"{_hour(h.start)}-{_hour(h.end)}"
-                             for h in schedule.hours if h.weekday == day) for day in range(7)}
-    groups: list[list] = []  # [first day, last day, hours], merging equal neighbours
-    for day in range(7):
-        if not by_day[day]:
-            continue
-        if groups and groups[-1][1] == day - 1 and groups[-1][2] == by_day[day]:
+def _today() -> date:
+    return utcnow().astimezone(get_settings().tz).date()
+
+
+def season_hours(season: Season) -> str:
+    """e.g. "Monday-Saturday 9 AM-1 PM, 2 PM-6 PM; Sunday 10 AM-12 PM"."""
+    groups: list[list] = []  # [first day, last day, periods], merging equal neighbours
+    for day, periods in enumerate(season.week):
+        if groups and groups[-1][2] == periods:
             groups[-1][1] = day
         else:
-            groups.append([day, day, by_day[day]])
+            groups.append([day, day, periods])
     return "; ".join(
-        f"{DAY_NAMES[a]}{'' if a == b else '-' + DAY_NAMES[b]} {hours}" for a, b, hours in groups
-    ) or "no working hours set"
+        f"{DAY_NAMES[a]}{'' if a == b else '-' + DAY_NAMES[b]} "
+        + ", ".join(f"{_hour(start)}-{_hour(end)}" for start, end in periods)
+        for a, b, periods in groups if periods)
+
+
+def _lunch(season: Season) -> str:
+    (_, start), (end, _) = season.week[0]
+    return f"Lunch break {_hour(start)}-{_hour(end)}, not on Sunday."
+
+
+def clinic_timings(today: Optional[date] = None) -> str:
+    """
+    Written from the hours above, so replies can't disagree with the bookings.
+    The current season comes first and is marked, so a small model picks it.
+    """
+    now = season_on(today or _today())
+    other = SUMMER if now is WINTER else WINTER
+    return "\n".join([
+        f"Current timings ({now.name.lower()}, {now.months}): {season_hours(now)}. {_lunch(now)}",
+        f"Not current. Only for dates in {other.name.lower()} ({other.months}): {season_hours(other)}. {_lunch(other)}",
+        "Give the current timings unless the patient asks about another time of the year.",
+        "The clinic is closed at all other times. All doctors work these hours, except on leave.",
+    ])
 
 
 def public_doctors() -> list[DoctorPublicView]:
     names = {d.department_id: d.name for d in list_departments()}
+    now = season_on(_today())
+    hours = f"{season_hours(now)} ({now.name.lower()} timings, {now.months})"
     return [
         DoctorPublicView(
             doctor_id=d.doctor_id, name=d.name, department_id=d.department_id,
             department_name=names.get(d.department_id, ""), profile=d.profile,
-            hours=format_hours(d.schedule),
+            hours=hours,
         )
         for d in list_doctors()
     ]
@@ -244,17 +281,17 @@ def public_doctors() -> list[DoctorPublicView]:
 
 def clinic_directory() -> str:
     """Live facts for the reply writer. In the document index they would go stale."""
-    today = utcnow().astimezone(get_settings().tz).date()
+    today = _today()
     away = {  # dates only: the reason is private to the doctor
-        d.doctor_id: "".join(f" Away {t.start_date} to {t.end_date}."
+        d.doctor_id: "".join(f" On leave {t.start_date} to {t.end_date}."
                              for t in d.time_off if t.end_date >= today)
         for d in list_doctors()
     }
     doctors = public_doctors()
-    lines = ["Departments and doctors (current clinic records)"]
+    lines = [f"All doctors currently work {season_hours(season_on(today))}, except on leave."]
     for dep in list_departments():
         lines.append(f"{dep.name}: {dep.description}".rstrip(": "))
-        lines += [f"- {d.name}, regular hours {d.hours}.{away.get(d.doctor_id, '')} {d.profile}".rstrip()
+        lines += [f"- {d.name}. {d.profile}{away.get(d.doctor_id, '')}".rstrip()
                   for d in doctors if d.department_id == dep.department_id]
     return "\n".join(lines)
 
@@ -390,7 +427,7 @@ def assign_doctor(
     pool = candidate_doctors(patient_id, mentioned_ids, department_id)
     if not pool:
         return None
-    today = utcnow().astimezone(get_settings().tz).date()
+    today = _today()
     everyone = list_doctors()
     colleagues = [d for d in everyone if d.department_id == pool[0].department_id]
     # Someone away can't answer today: try colleagues, then anyone, before giving up.
@@ -420,8 +457,7 @@ def slots_for_day(doctor: Doctor, day: date) -> list[Slot]:
     """One-hour slots in clinic local time. None on leave or if inactive."""
     if not doctor.active or on_leave(doctor, day):
         return []
-    hours = [h for w in doctor.schedule.hours if w.weekday == day.weekday()
-             for h in range(w.start, w.end)]
+    hours = [h for start, end in season_on(day).week[day.weekday()] for h in range(start, end)]
     starts = [datetime.combine(day, time(h), tzinfo=get_settings().tz) for h in hours]
     return [(s, s + APPOINTMENT_LENGTH) for s in starts]
 
@@ -469,11 +505,6 @@ def parse_time(value: Optional[str]) -> Optional[time]:
     if not match or int(match[1]) > 23 or int(match[2]) > 59:
         return None
     return time(int(match[1]), int(match[2]))
-
-
-def format_slot(start: datetime) -> str:
-    local = start.astimezone(get_settings().tz)
-    return f"{local:%A}, {local.day} {local:%B %Y} at {local.hour % 12 or 12}:{local:%M %p}"
 
 
 def find_options(
@@ -552,8 +583,8 @@ def get_upcoming_appointments(patient_id: str) -> list[Appointment]:
 
 def get_doctor_appointments(doctor_id: str) -> list[DoctorAppointmentView]:
     """
-    Changing hours or adding leave never cancels a booking silently. Bookings
-    that no longer fit are flagged, so a person can contact the patient.
+    Adding leave never cancels a booking silently. Bookings that no longer fit
+    are flagged, so a person can contact the patient.
     """
     doctor = get_doctor(doctor_id)
     return [
@@ -576,18 +607,46 @@ class AppointmentWish(BaseModel):
     wanted_time: Optional[time] = None
 
 
+class AppointmentReply(NamedTuple):
+    text: str
+    proposal: Optional[AppointmentProposal] = None
+    # Suggested answers, if the clinic has to ask which department or doctor.
+    choices: list[str] = []
+
+
+def _ask_who(patient_id: str, lines: list[str]) -> AppointmentReply:
+    """
+    Nothing is offered until the patient has said who they want to see. A saved
+    preference is only suggested first, never assumed.
+    """
+    doctors = list_doctors()
+    staffed = [(d, names) for d in list_departments()
+               if (names := [x.name for x in doctors if x.department_id == d.department_id])]
+    patient = get_patient(patient_id)
+    preferred = [d.name for d in doctors if patient and d.doctor_id == patient.preferred_doctor_id]
+    names = [d.name for d, _ in staffed]
+    if patient and not preferred:
+        preferred = [d.name for d, _ in staffed if d.department_id == patient.preferred_department_id]
+    lines.append("Which department or doctor would you like to see?")
+    listing = "\n".join(f"- {d.name}: {', '.join(who)}" for d, who in staffed)
+    ending = "Please choose below, or reply with a department or a doctor's name."
+    if default := next((d.name for d, _ in staffed if d.is_default), None):
+        ending += f" If you are not sure, choose {default}."
+    return AppointmentReply(f"{' '.join(lines)}\n{listing}\n\n{ending}",
+                            choices=list(dict.fromkeys(preferred + names)))
+
+
 def _describe(options: list[OfferOption], specialties: dict[str, str]) -> str:
     return "\n".join(
         f"- {format_slot(o.start)} with {o.doctor_name}{specialties.get(o.doctor_id, '')}"
         for o in options)
 
 
-def propose_appointment_change(
-    patient_id: str, wish: AppointmentWish
-) -> tuple[str, Optional[AppointmentProposal]]:
+def propose_appointment_change(patient_id: str, wish: AppointmentWish) -> AppointmentReply:
     """
-    Reply text plus an optional offer. The wording is fixed rather than
-    LLM-written, so the reply can never claim something that didn't happen.
+    Reply text plus an offer, or a question if the patient hasn't said who they
+    want to see. The wording is fixed rather than LLM-written, so the reply can
+    never claim something that didn't happen.
     """
     department_names = {d.department_id: d.name for d in list_departments()}
     doctors = {d.doctor_id: d for d in list_doctors(include_inactive=True)}
@@ -605,51 +664,60 @@ def propose_appointment_change(
 
     if wish.action == AppointmentAction.VIEW:
         if not booked:
-            return "You have no upcoming appointments. Would you like to book one?", None
-        return f"Your upcoming appointments:\n{_describe(meant, specialties)}", None
+            return AppointmentReply("You have no upcoming appointments. To book one, tell us which "
+                                    "department or doctor you would like to see.")
+        return AppointmentReply(f"Your upcoming appointments:\n{_describe(meant, specialties)}")
 
     if wish.action == AppointmentAction.CANCEL:
         if not booked:
-            return "I couldn't find an upcoming appointment to cancel.", None
+            return AppointmentReply("I couldn't find an upcoming appointment to cancel.")
         tz = get_settings().tz
         meant = [o for o in meant if o.start.astimezone(tz).date() == wish.wanted_date] or meant
         question = ("It is still booked. Please confirm below if you want to cancel it."
                     if len(meant) == 1 else
                     "All of these are still booked. Please choose below which one to cancel.")
-        return (f"{_describe(meant, specialties)}\n\n{question}",
-                AppointmentProposal(action=wish.action, options=meant))
+        return AppointmentReply(f"{_describe(meant, specialties)}\n\n{question}",
+                                AppointmentProposal(action=wish.action, options=meant))
 
     # Nothing to move, so treat a reschedule as a new booking.
     action = wish.action if booked else AppointmentAction.BOOK
     current = None
     if action == AppointmentAction.RESCHEDULE:
         if len(meant) > 1:
-            return (f"You have more than one appointment:\n{_describe(meant, specialties)}\n\n"
-                    "Please send a new message naming the doctor and the new time, for example: "
-                    f"\"Move my appointment with {meant[0].doctor_name} to Monday at 10 AM\".", None)
+            return AppointmentReply(
+                f"You have more than one appointment:\n{_describe(meant, specialties)}\n\n"
+                "Please send a new message naming the doctor and the new time, for example: "
+                f"\"Move my appointment with {meant[0].doctor_name} to Monday at 10 AM\".")
         current = meant[0]
 
+    lines = []
+    if wish.unknown_doctor and not wish.doctor_ids:
+        lines.append("I couldn't find that doctor at this clinic.")
+    department_id = wish.department_id
+    if department_id and not any(d.active and d.department_id == department_id for d in doctors.values()):
+        lines.append(f"There is no doctor in {department_names.get(department_id, 'that department')} right now.")
+        department_id = None
+    if not current and not wish.doctor_ids and not department_id and any(d.active for d in doctors.values()):
+        return _ask_who(patient_id, lines)
+
     doctor = doctors.get(current.doctor_id) if current else None
-    if doctor and not wish.doctor_ids and wish.department_id in (None, doctor.department_id):
+    if doctor and not wish.doctor_ids and department_id in (None, doctor.department_id):
         # Moving an appointment keeps its doctor unless another one was asked for.
         candidates = [doctor] if doctor.active else candidate_doctors(patient_id, [], doctor.department_id)
     else:
-        candidates = candidate_doctors(patient_id, wish.doctor_ids, wish.department_id)
+        candidates = candidate_doctors(patient_id, wish.doctor_ids, department_id)
     if not candidates:
-        return "Sorry, no doctors are available for booking right now.", None
+        return AppointmentReply("Sorry, no doctors are available for booking right now.")
 
     options, as_asked = find_options(
         candidates, wish.wanted_date, wish.wanted_time,
         patient_busy=[o.start for o in booked if o != current],
     )
-    lines = []
-    if wish.unknown_doctor and not wish.doctor_ids:
-        lines.append("I couldn't find that doctor at this clinic.")
     who = candidates[0].name if len(candidates) == 1 else "our doctors"
     if not options:
         lines.append(f"Sorry, there are no open appointments with {who} in the {SEARCH_DAYS} days "
                      "from the date you asked about. Please try another date or doctor.")
-        return " ".join(lines), None
+        return AppointmentReply(" ".join(lines))
     if not as_asked:
         lines.append(f"The time you asked for isn't available with {who}.")
     if current:
@@ -661,8 +729,8 @@ def propose_appointment_change(
               else f"Nothing is {done} yet. Please choose one below.")
     if action == AppointmentAction.BOOK and booked:
         ending += f"\n\nYou already have:\n{_describe(booked, specialties)}"
-    return (f"{' '.join(lines)}\n{_describe(options, specialties)}\n\n{ending}",
-            AppointmentProposal(action=action, options=options, current=current))
+    return AppointmentReply(f"{' '.join(lines)}\n{_describe(options, specialties)}\n\n{ending}",
+                            AppointmentProposal(action=action, options=options, current=current))
 
 
 # --- Appointments: confirmed changes -----------------------------------------
@@ -678,7 +746,7 @@ def _apply(
     if p.action != AppointmentAction.CANCEL:
         if option.start <= utcnow():
             return False, "That time has already passed. Please send a new request."
-        # The doctor's hours or leave may have changed since the offer.
+        # The doctor may have taken leave since the offer.
         if not works_at(get_doctor(option.doctor_id), option.start):
             return False, (f"Sorry, {option.doctor_name} is no longer available then. "
                            "Please send a new request.")
@@ -714,13 +782,6 @@ def _apply(
         return False, "Sorry, that time was just taken. Please send a new request."
 
 
-_CHOICE_TEXT = {
-    AppointmentAction.BOOK: "Yes, book {}.",
-    AppointmentAction.RESCHEDULE: "Yes, move my appointment to {}.",
-    AppointmentAction.CANCEL: "Yes, cancel {}.",
-}
-
-
 def _finish_answer(message_id: str, ok: bool, outcome: str) -> None:
     status = ProposalStatus.CONFIRMED if ok else ProposalStatus.FAILED
     _col("messages").update_one(
@@ -747,11 +808,9 @@ def answer_proposal(
     now = utcnow()
     if accept:
         chosen = proposal.options[option]
-        said = _CHOICE_TEXT[proposal.action].format(
-            f"{format_slot(chosen.start)} with {chosen.doctor_name}")
-        entries = [FollowUp(sender=Sender.PATIENT, text=said, at=now)]
+        entries = [FollowUp(sender=Sender.PATIENT, text=proposal.label(chosen), at=now)]
     else:
-        entries = [FollowUp(sender=Sender.PATIENT, text="No, thanks.", at=now),
+        entries = [FollowUp(sender=Sender.PATIENT, text="No, thanks", at=now),
                    FollowUp(sender=Sender.CLINIC, text="No changes were made.", at=now)]
     # Claimed and saved in one step: a double click can't act twice, and the
     # answer is on record even if the server stops right after it.
@@ -854,8 +913,7 @@ def migrate_from_milestone_1() -> int:
         )
         entries = []
         if answered:
-            said = "No, thanks." if declined else _CHOICE_TEXT[proposal.action].format(
-                f"{format_slot(target.start)} with {name}")
+            said = "No, thanks" if declined else proposal.label(target)
             result = p.get("outcome") or "This change may not have completed. Please check with the clinic."
             entries = [FollowUp(sender=Sender.PATIENT, text=said, at=doc["updated_at"]),
                        FollowUp(sender=Sender.CLINIC, text=result, at=doc["updated_at"])]

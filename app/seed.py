@@ -1,6 +1,6 @@
 """
 Demo data. Safe to run repeatedly: adds what is missing, never overwrites
-doctors, schedules or preferences you changed.
+doctors, leave or preferences you changed.
     python -m app.seed
     python -m app.seed --reset    # DELETE everything in the database first
 """
@@ -13,7 +13,7 @@ from app.clinic import (
     insert_appointment,
     migrate_from_milestone_1,
 )
-from app.data import Appointment, Department, Doctor, Patient, WeeklySchedule, WorkingHours
+from app.data import Appointment, Department, Doctor, Patient
 from app.functions import _col, add_patient_if_missing, ensure_indexes, new_appointment_id
 
 DEPARTMENTS = [
@@ -36,36 +36,19 @@ DEPARTMENTS = [
 ]
 
 
-def week(days: range | list[int], *periods: tuple[int, int]) -> list[WorkingHours]:
-    return [WorkingHours(weekday=d, start=a, end=b) for d in days for a, b in periods]
+def doctor(doctor_id: str, name: str, department_id: str, profile: str) -> Doctor:
+    return Doctor(doctor_id=doctor_id, name=name, department_id=department_id, profile=profile)
 
 
-def doctor(doctor_id: str, name: str, department_id: str, profile: str,
-           hours: list[WorkingHours]) -> Doctor:
-    return Doctor(doctor_id=doctor_id, name=name, department_id=department_id, profile=profile,
-                  schedule=WeeklySchedule(hours=hours))
-
-
-MON_FRI, MON_SAT, SUNDAY = range(5), range(6), [6]
-# All within the clinic timings in rag/documents/clinic_info.md, lunch included.
 DOCTORS = [
-    # D001 was Milestone 1's only doctor and keeps the same hours.
-    doctor("D001", "Dr. Anil Sharma", "general-medicine", "General physician",
-           week(MON_SAT, (9, 12), (13, 17)) + week(SUNDAY, (9, 11))),
-    doctor("D002", "Dr. Meera Iyer", "general-medicine", "General physician, diabetes care",
-           week(MON_FRI, (10, 12), (13, 17))),
-    doctor("D003", "Dr. Kavya Rao", "dermatology", "Skin and hair specialist",
-           week(MON_FRI, (9, 12), (13, 16))),
-    doctor("D004", "Dr. Arjun Mehta", "dermatology", "Skin specialist",
-           week([1, 3, 5], (10, 12), (13, 17))),
-    doctor("D005", "Dr. Vikram Singh", "orthopedics", "Bone and joint surgeon",
-           week(MON_FRI, (9, 12))),
-    doctor("D006", "Dr. Neha Kapoor", "orthopedics", "Sports injuries and physiotherapy",
-           week([0, 2, 4, 5], (13, 17))),
-    doctor("D007", "Dr. Farah Khan", "pediatrics", "Children's doctor",
-           week(MON_SAT, (9, 12))),
-    doctor("D008", "Dr. Rohan Das", "pediatrics", "Newborns and children",
-           week(MON_FRI, (13, 17))),
+    doctor("D001", "Dr. Anil Sharma", "general-medicine", "General physician"),  # Milestone 1's only doctor
+    doctor("D002", "Dr. Meera Iyer", "general-medicine", "General physician, diabetes care"),
+    doctor("D003", "Dr. Kavya Rao", "dermatology", "Skin and hair specialist"),
+    doctor("D004", "Dr. Arjun Mehta", "dermatology", "Skin specialist"),
+    doctor("D005", "Dr. Vikram Singh", "orthopedics", "Bone and joint surgeon"),
+    doctor("D006", "Dr. Neha Kapoor", "orthopedics", "Sports injuries and physiotherapy"),
+    doctor("D007", "Dr. Farah Khan", "pediatrics", "Children's doctor"),
+    doctor("D008", "Dr. Rohan Das", "pediatrics", "Newborns and children"),
 ]
 
 PATIENTS = [
@@ -107,5 +90,5 @@ def seed(reset: bool = False) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--reset", action="store_true",
-                        help="delete all clinic data, including schedules and messages, first")
+                        help="delete all clinic data, including doctors, leave and messages, first")
     seed(reset=parser.parse_args().reset)

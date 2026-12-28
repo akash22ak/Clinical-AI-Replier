@@ -1,4 +1,4 @@
-# CLAUDE.md — Clinic AI Replier (Milestone 2)
+# CLAUDE.md — Clinic AI Replier (Milestone 3)
 
 A demo clinic messaging system: ONE clinic, several departments and doctors, many patients.
 A patient message goes through a LangGraph pipeline (de-identify → classify →
@@ -47,16 +47,18 @@ app/
   config.py          # pydantic-settings; all env vars
   data.py            # ALL schemas/enums
   functions.py       # Mongo clients (sync+async), indexes, patients, messages, doctor queue
-  clinic.py          # departments, doctors, schedules, leave, doctor routing, appointments, upgrade from M1
+  clinic.py          # departments, doctors, clinic hours, leave, doctor routing, appointments, upgrade from M1
   seed.py            # demo data: python -m app.seed
   deid.py            # Presidio wrapper
   llm.py             # gateway + intent/risk + validation + routing policy + LangGraph graph + run_workflow
   api.py             # FastAPI app (async routes, lifespan)
+  evaluate.py        # python -m app.evaluate: scores the real models on eval_dataset.json
+  eval_dataset.json  # labelled messages and drafts
   rag/
     __init__.py
-    retriever.py     # chunking, Chroma build, BM25+dense hybrid retrieval
+    retriever.py     # one passage per topic, Chroma build, BM25+dense search over several wordings
     generator.py     # structured draft-response generation
-    rag_pipeline.py  # retriever + generator in one call
+    rag_pipeline.py  # search + rerank + draft in one call
     documents/clinic_info.md
 streamlit_patient.py
 streamlit_doctor.py
@@ -73,6 +75,7 @@ python -m spacy download en_core_web_lg
 mongod --dbpath ./data/db                       # or point MONGODB_URI at Atlas
 python -m app.seed
 python -m app.rag.retriever                     # (re)build Chroma index
+python -m app.evaluate --quick                  # score the AI (needs Ollama and the index)
 uvicorn app.api:app --reload --port 8000
 streamlit run streamlit_patient.py
 streamlit run streamlit_doctor.py --server.port 8502
@@ -100,6 +103,9 @@ deidentify   ┘                                    └─> rag_retrieve ──�
 - Appointment replies are fixed text plus an `AppointmentProposal` (1-3 options). Bookings change
   only in `clinic.answer_proposal`, after the patient confirms. Unique partial indexes block double
   booking of a doctor or a patient.
+- `Message.appointment_request` keeps an open booking or move, so the next message can build on it by
+  code (`_merge_request`). An answer that only says who ("Dermatology") skips the LLM (`only_says_who`).
+- The button text is `AppointmentProposal.label`. The chat stores exactly that text: never reword it.
 - The patient's answer and the result are stored in `Message.follow_ups` with times, and each change
   in `Appointment.history`. The offer goes PENDING -> PROCESSING -> CONFIRMED/FAILED, so a restart
   halfway can be finished truthfully (`recover_after_restart`).
@@ -108,12 +114,26 @@ deidentify   ┘                                    └─> rag_retrieve ──�
   `HITL_PENDING` (error in `hitl_reason`) and it re-raises. Startup does the same for
   messages interrupted by a restart, so run ONE backend process.
 
+## Better AI (Milestone 3)
+- One classification call returns the labels AND `search_query` (the message as a full question,
+  using the last 3 messages of the past day, masked). No separate rewriting call: each call is slow.
+- Search runs on the original and the rewritten text; `rerank` lets the LLM pick passage numbers,
+  which code checks. If reranking fails, the search order stands. `RERANK_ENABLED=false` skips it.
+- `unsupported_facts` (code) runs before the LLM fact-check and skips it if something is invented.
+- Citations are filtered to titles of passages that were really used.
+- `app.evaluate` runs `run_workflow` on an in-memory clinic (mongomock). **0 unsafe automatic
+  replies is the bar.** Rerun it after changing a prompt, model or limit. Never copy dataset
+  examples into a prompt (a test checks this).
+
 ## HITL routing policy — `needs_hitl(...) -> HitlDecision(needs_hitl, reason)`
 Evaluated in this order; first match wins; `reason` is shown to the doctor:
 1. intent is refill, medication question, symptom, medical advice or unknown → HITL always
 2. `risk != LOW`
-3. `risk_confidence < RISK_HITL_MIN_CONFIDENCE` (default 0.7)
-4. `grounded == False`
+3. symptom or medicine words, if the reply is written by the LLM (not fixed appointment text)
+4. `intent_confidence < INTENT_HITL_MIN_CONFIDENCE` (0.6) or `risk_confidence <
+   RISK_HITL_MIN_CONFIDENCE` (0.7)
+5. the clinic information doesn't answer the question (except small talk)
+6. `grounded == False`
 
 Emergency wording (`has_red_flag`, a regex on the original text) forces risk to HIGH and
 shows the patient a fixed notice immediately, even if the LLM is down.
@@ -121,10 +141,16 @@ shows the patient a fixed notice immediately, even if the LLM is down.
 ## Doctor routing (`clinic.py`, deterministic)
 - Doctor names are found by code in the original text (`find_doctor_mentions`) and kept through
   masking as "Dr. Kavya Rao (D003)". The LLM can only pick among doctors the patient named.
-- Order: named doctor, needed department (keyword match, else checked LLM value), saved preference,
-  usual doctor, default department. Queue assignment then skips doctors on leave and balances load.
+- **Booking needs a named doctor or department** (user decision, Dec 2026). Otherwise `_ask_who` asks,
+  with `AppointmentRequest.choices` as buttons. A saved preference is only suggested first.
+- All doctors work the season's hours (user decision): `clinic.SUMMER` April-September,
+  `clinic.WINTER` October-March, chosen by the date of the slot. Only leave differs. These constants
+  are the only place for hours: replies get them live from `clinic_timings()`. Never write hours in
+  `rag/documents/` (a test checks this). Tests must pass in both seasons.
+- Queue order: named doctor, needed department (keyword match, else checked LLM value), saved
+  preference, usual doctor, default department. Queue assignment then skips doctors on leave and balances load.
 - `visible_to`: the assigned doctor; HIGH-risk, unclassified and unassigned messages go to everyone.
-- Schedule or leave changes never cancel bookings; conflicts are flagged for a person.
+- Leave never cancels bookings; conflicts are flagged for a person.
 
 ## Concurrency model (decided)
 - API routes are `async def` using `AsyncMongoClient`; async DB helpers are
@@ -171,6 +197,8 @@ shows the patient a fixed notice immediately, even if the LLM is down.
     handle HTTP 409 (already resolved) with a warning + queue refresh, and show
     ONE queue item at a time (single-item triage), not N widgets. Answered messages
     are read-only expanders in the right-hand column (`GET /doctor/answered`).
+    Every page where something can be added uses `list_header` (heading left, ➕ right, `st.dialog`
+    form) and `list_item` rows (user decision).
 12. **qwen3:8b is small and thinks by default.** Keep `reasoning=False`, `num_ctx` set, dates
     given as a lookup table, and never trust its risk score alone.
 13. **Clinic hours are local time** (`CLINIC_TIMEZONE`); Mongo stores UTC. Convert with
@@ -199,12 +227,14 @@ shows the patient a fixed notice immediately, even if the LLM is down.
 `MONGODB_URI`, `MONGODB_DB_NAME`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`,
 `OLLAMA_EMBEDDING_MODEL`, `OLLAMA_NUM_CTX`, `OLLAMA_TIMEOUT_SECONDS`,
 `CHROMA_PERSIST_DIR`, `CHECKPOINT_DB_PATH`,
-`CLINIC_TIMEZONE`, `EMERGENCY_NUMBER`, `BACKEND_BASE_URL`, `RISK_HITL_MIN_CONFIDENCE`.
+`CLINIC_TIMEZONE`, `EMERGENCY_NUMBER`, `BACKEND_BASE_URL`,
+`INTENT_HITL_MIN_CONFIDENCE`, `RISK_HITL_MIN_CONFIDENCE`, `RERANK_ENABLED`.
 
-## Definition of done (Milestone 2)
+## Definition of done (Milestone 3)
+`python -m app.evaluate` with the real models reports 0 unsafe automatic replies. And, from before:
 The Milestone 1 flows work end to end: (1) clinic question → RAG → auto-reply,
 (2) appointment request → Mongo + scheduler → reply, (3) medical/refill →
-HITL → doctor approves/edits → patient sees it. Plus: each doctor has their own hours,
+HITL → doctor approves/edits → patient sees it. Plus: each doctor has their own
 leave and queue; patients can ask for a doctor or department, or save a preference; a busy
 doctor leads to an alternative time or colleague; confirmations and declines are stored. All items in
 `docs/REVIEW_FEEDBACK.md` are DONE or explicitly deferred; tests green.

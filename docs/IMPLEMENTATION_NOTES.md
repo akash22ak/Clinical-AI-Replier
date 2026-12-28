@@ -303,3 +303,35 @@ right before `st.rerun()` is wiped by the rerun).
 - **Doctors are stored with `model_dump(mode="json")`**, because BSON has no date-without-time type.
 - **Upgrade:** `migrate_from_milestone_1()` runs at startup and in `app.seed`, and does nothing the
   second time.
+
+## Milestone 3 (current code; where older sections differ, this one wins)
+
+- `retrieve_clinic_context` became `search(queries)`: hybrid results per wording, merged with RRF.
+- `run_rag_pipeline` returns a `RagResult` (draft, context, titles before and after reranking,
+  `answered`). `answered` is false if the reranker found nothing or the draft says so.
+- `needs_hitl` takes both confidences and both limits. `decide(state, min_intent, min_risk)` applies it
+  to a graph state, so the evaluation can replay recorded results with other limits.
+- The state also holds the masked `conversation`. Doctors named in earlier patient messages count
+  only if the new message names none (`recent_doctor_ids`).
+- Evaluation cases use demo doctors, so their labels don't depend on the user's database.
+
+## Milestone 3.1 (user feedback; where older sections differ, this one wins)
+
+- `Doctor.schedule`, `WeeklySchedule` and the schedule route are gone. `slots_for_day` uses
+  `CLINIC_HOURS`. Old `schedule` fields in MongoDB are ignored.
+- `propose_appointment_change` returns `AppointmentReply(text, proposal, choices)`. `choices` is set
+  when it asks for a department or doctor instead of offering times.
+- `_merge_request` combines the model's values with the open `AppointmentRequest`. A message that says
+  "an appointment" or "my appointment" is a request of its own, unless it answers an open question.
+- `is_plain_request`: if a message holds only filler, date and booking words, a department guessed by
+  the model is dropped.
+- Streamlit's `AppTest` reruns the whole page, not only an `st.dialog`, so check pop-ups in a browser too.
+
+## Milestone 3.2 (user feedback; where older sections differ, this one wins)
+
+- `CLINIC_HOURS` became `SUMMER` and `WINTER`. `season_on(day)` picks one by month.
+- "Clinic Timings" is a live passage from `clinic_timings()`, like the doctor directory. It lists the
+  current season first. Live passages are always kept when reranking is off or fails.
+- Evaluation labels use `{OPEN}`, `{LUNCH}`, `{CLOSE}`, `{SUNDAY_OPEN}` and `{SUNDAY_CLOSE}`, filled in for the season.
+- The doctor screen shows confirmations in a container that always exists. Otherwise the elements below
+  shift and Streamlit jumps back to the first tab.

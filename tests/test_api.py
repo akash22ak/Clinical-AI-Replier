@@ -8,8 +8,9 @@ from app.clinic import AppointmentWish
 from app.data import AppointmentAction, Message, MessageStatus
 
 
-def make_offer(action=AppointmentAction.BOOK, patient="P001", **wish):
-    return clinic.propose_appointment_change(patient, AppointmentWish(action=action, **wish))[1]
+def make_offer(action=AppointmentAction.BOOK, patient="P001", department_id="general-medicine", **wish):
+    return clinic.propose_appointment_change(
+        patient, AppointmentWish(action=action, department_id=department_id, **wish)).proposal
 
 
 @pytest.fixture
@@ -117,9 +118,6 @@ def test_clinic_setup_routes(client):
     assert client.post("/departments", json={"name": "Eye Care"}).status_code == 409
     new = client.post("/doctors", json={"name": "Asha Menon", "department_id": "eye-care", "profile": ""}).json()
     path = f"/doctors/{new['doctor_id']}"
-    hours = {"hours": [{"weekday": 0, "start": 9, "end": 12}]}
-    assert client.put(f"{path}/schedule", json=hours).json()["schedule"] == hours
-    assert client.put(f"{path}/schedule", json={"hours": [{"weekday": 0, "start": 12, "end": 9}]}).status_code == 422
     leave = {"start_date": "2099-01-01", "end_date": "2099-01-05", "reason": "private reason"}
     off = client.post(f"{path}/time-off", json=leave).json()["time_off"][0]
     assert "private reason" not in client.get("/doctors").text
@@ -206,17 +204,19 @@ def shown(at):
 
 def test_patient_screen_books_the_chosen_option(screens, db):
     at = open_offer(department_id="dermatology")
+    label = button(at, "Dr. Arjun Mehta").label
     button(at, "Dr. Arjun Mehta").click().run()
     assert not at.exception
-    assert any(t.startswith("Yes, book") for t in shown(at)) and any(t.startswith("Booked:") for t in shown(at))
+    # The chat shows the option exactly as it was on the button.
+    assert label in shown(at) and any(t.startswith("Booked:") for t in shown(at))
     assert db["appointments"].find_one({})["doctor_id"] == "D004"
-    assert not [b for b in at.button if "Book" in b.label]
+    assert not [b for b in at.button if "Dr. " in b.label]
 
 
 def test_patient_screen_declines(screens, db):
     at = open_offer()
     button(at, "No, thanks").click().run()
-    assert shown(at)[-2:] == ["No, thanks.", "No changes were made."]
+    assert shown(at)[-2:] == ["No, thanks", "No changes were made."]
     assert db["appointments"].count_documents({}) == 0
 
 
@@ -227,27 +227,80 @@ def test_patient_screen_saves_a_preference(screens):
     assert not at.exception and functions.get_patient("P001").preferred_doctor_id == "D003"
 
 
-def test_doctor_screen_schedule_and_leave(screens):
+def test_patient_screen_shows_the_question_with_its_choices(screens):
+    ask = lambda mid: functions.insert_message(Message(
+        message_id=mid, patient_id="P001", text="appointment please", status=MessageStatus.AUTO_SENT,
+        final_response="Which one?", appointment_request={"action": "BOOK", "choices": ["Dermatology"]}))
+    ask("M1"), ask("M2")
+    at = AppTest.from_file("streamlit_patient.py", default_timeout=30).run()
+    assert [b.label for b in at.button].count("Dermatology") == 1  # only for the latest question
+    button(at, "Dermatology").click().run()
+    assert not at.exception and shown(at)[0] == "Dermatology"      # sent word for word
+    assert "Dermatology" not in [b.label for b in at.button]
+
+
+def test_doctor_edit_removes_the_choices(client):
+    fields = dict(appointment_request={"action": "BOOK", "choices": ["Dermatology"]})
+    waiting("M1", **fields)
+    waiting("M2", **fields)
+    choices = lambda: {m["message_id"]: m["choices"] for m in client.get("/messages/P001").json()}
+    assert choices() == {"M1": [], "M2": []}  # not approved yet
+    respond(client, "M1"), respond(client, "M2", "Please call us")
+    assert choices() == {"M1": ["Dermatology"], "M2": []}
+
+
+def test_doctor_screen_leave(screens):
+    at = AppTest.from_file("streamlit_doctor.py", default_timeout=30).run()
+    assert [t.label for t in at.tabs] == ["Messages", "Appointments", "Leave", "Doctors", "Departments"]
+    at.selectbox(key="doctor_id").set_value("D005").run()
+    assert "No leave applied." in [i.value for i in at.info]
+    assert not at.date_input  # the form only opens with the plus button
+    at.button(key="add_Leave").click().run()
+    assert not at.exception and [d.label for d in at.date_input] == ["First day", "Last day"]
+    next(t for t in at.text_input if t.label.startswith("Reason")).set_value("Conference")
+    # A browser reruns only the pop-up. AppTest reruns the page, so keep the pop-up open.
+    at.button(key="add_Leave").click()
+    button(at, "Apply").click().run()
+    assert not at.exception and at.success[0].value == "Leave added."
+    leave, = clinic.get_doctor("D005").time_off
+    assert leave.start_date == leave.end_date and "Conference" in shown(at)
     at = AppTest.from_file("streamlit_doctor.py", default_timeout=30).run()
     at.selectbox(key="doctor_id").set_value("D005").run()
-    monday = at.text_input(key="h_D005_0")
-    assert monday.value == "9-12"
-    monday.set_value("9 to 12")
-    button(at, "Save weekly hours").click().run()
-    assert "is not a time range" in at.error[0].value
-    at.text_input(key="h_D005_0").set_value("8-10, 14-16")
-    button(at, "Save weekly hours").click().run()
-    assert not at.exception
-    assert "Monday 8 AM-10 AM, 2 PM-4 PM" in clinic.format_hours(clinic.get_doctor("D005").schedule)
-    button(at, "Add leave").click().run()
-    assert not at.exception and len(clinic.get_doctor("D005").time_off) == 1
+    button(at, "Remove").click().run()
+    assert not at.exception and clinic.get_doctor("D005").time_off == []
 
 
-def test_doctor_screen_setup(screens):
+def in_popup(opener, **values):
+    """Open a pop-up on a fresh page, fill it in and press Save."""
     at = AppTest.from_file("streamlit_doctor.py", default_timeout=30).run()
-    next(t for t in at.text_input if t.label == "Name").set_value("Asha Menon")
-    button(at, "Save doctor").click().run()
-    assert not at.exception and clinic.get_doctor("D009").name == "Dr. Asha Menon"
-    at.button(key="active_D001").click().run()  # the doctor currently selected
+    at.button(key=opener).click().run()
+    assert not at.exception
+    for label, value in values.items():
+        next(t for t in at.text_input if t.label == label).set_value(value)
+    at.button(key=opener).click()  # a browser reruns only the pop-up, AppTest the whole page
+    button(at, "Save").click().run()
+    assert not at.exception
+    return at
+
+
+def test_doctor_screen_adds_and_edits_doctors(screens):
+    at = in_popup("add_Doctors", Name="Asha Menon")
+    assert at.success[0].value == "Doctor saved." and clinic.get_doctor("D009").name == "Dr. Asha Menon"
+    at = in_popup("add_Doctors", Name="Dr Asha Menon")
+    assert "already works here" in at.error[0].value       # the pop-up explains, and stays open
+    in_popup("edit_D009", **{"Short profile": "Eye specialist"})
+    assert clinic.get_doctor("D009").profile == "Eye specialist" and clinic.get_doctor("D009").name == "Dr. Asha Menon"
+
+
+def test_doctor_screen_adds_a_department(screens):
+    at = in_popup("add_Departments", Name="Eye Care", **{"Words patients use, separated by commas": "eye, vision"})
+    assert at.success[0].value == "Department added."
+    assert next(d for d in clinic.list_departments() if d.name == "Eye Care").keywords == ["eye", "vision"]
+    assert any("Eye Care" in m.value and "no doctors yet" in m.value for m in at.markdown)
+
+
+def test_doctor_screen_deactivates_the_selected_doctor(screens):
+    at = AppTest.from_file("streamlit_doctor.py", default_timeout=30).run()
+    at.button(key="active_D001").click().run()
     assert not at.exception and clinic.get_doctor("D001").active is False
     assert at.selectbox(key="doctor_id").value == "D002"
