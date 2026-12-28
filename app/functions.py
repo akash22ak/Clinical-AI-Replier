@@ -7,7 +7,7 @@ in a worker thread); the async one (helpers prefixed `a`) serves FastAPI routes
 so a slow query never blocks the event loop.
 """
 import uuid
-from datetime import datetime, timedelta
+from datetime import timedelta
 from functools import lru_cache
 from typing import Any, Optional
 
@@ -15,7 +15,7 @@ from pymongo import AsyncMongoClient, MongoClient
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
 from app.config import get_settings
-from app.data import AppointmentStatus, Message, MessageStatus, Patient, RiskLevel, utcnow
+from app.data import AppointmentStatus, Message, MessageStatus, Patient, ReviewEvent, utcnow
 
 NO_ID = {"_id": 0}
 
@@ -129,15 +129,19 @@ def set_patient_preference(
 
 # --- Messages ----------------------------------------------------------------
 
-def _update_op(updates: dict[str, Any], new_status: Optional[MessageStatus]) -> dict:
+def _update_op(
+    updates: dict[str, Any], new_status: Optional[MessageStatus], event: Optional[ReviewEvent]
+) -> dict:
     """The flat status and its history entry must always change together."""
     now = utcnow()
     changes = {**updates, "updated_at": now}
-    op: dict[str, Any] = {"$set": changes}
+    pushes: dict[str, Any] = {}
     if new_status is not None:
         changes["status"] = new_status.value
-        op["$push"] = {"status_history": {"status": new_status.value, "at": now}}
-    return op
+        pushes["status_history"] = {"status": new_status.value, "at": now}
+    if event is not None:
+        pushes["review_history"] = event.model_dump()
+    return {"$set": changes} | ({"$push": pushes} if pushes else {})
 
 
 def insert_message(message: Message) -> None:
@@ -150,11 +154,6 @@ async def ainsert_message(message: Message) -> None:
 
 def get_message(message_id: str) -> Optional[Message]:
     doc = _col("messages").find_one({"message_id": message_id}, NO_ID)
-    return Message(**doc) if doc else None
-
-
-async def aget_message(message_id: str) -> Optional[Message]:
-    doc = await _acol("messages").find_one({"message_id": message_id}, NO_ID)
     return Message(**doc) if doc else None
 
 
@@ -174,36 +173,6 @@ def get_recent_messages(message: Message, limit: int = 3) -> list[Message]:
     return [Message(**d) for d in cursor.sort("created_at", -1).limit(limit)][::-1]
 
 
-def queue_order(message: Message) -> tuple[int, datetime]:
-    """Most urgent first, then longest waiting. Unknown risk counts as urgent."""
-    rank = {RiskLevel.HIGH: 0, None: 0, RiskLevel.MEDIUM: 1, RiskLevel.LOW: 2}
-    return rank[message.risk], message.created_at
-
-
-def visible_to(message: Message, doctor_id: str) -> bool:
-    """
-    A doctor sees their own messages, plus everything urgent or unassigned: an
-    emergency must not wait for one particular doctor to come online.
-    """
-    return message.assigned_doctor_id in (doctor_id, None) or message.risk in (RiskLevel.HIGH, None)
-
-
-async def aget_hitl_queue(doctor_id: str) -> list[Message]:
-    cursor = _acol("messages").find(
-        {
-            "status": MessageStatus.HITL_PENDING.value,
-            # The same rule as visible_to(), as a query.
-            "$or": [
-                {"assigned_doctor_id": {"$in": [doctor_id, None]}},
-                {"risk": {"$in": [RiskLevel.HIGH.value, None]}},
-            ],
-        },
-        NO_ID,
-    )
-    docs = await cursor.to_list(length=None)
-    return sorted((Message(**d) for d in docs), key=queue_order)
-
-
 async def aget_answered_messages(doctor_id: str, limit: int = 50) -> list[Message]:
     """What this doctor answered, latest answer first."""
     cursor = _acol("messages").find(
@@ -219,24 +188,12 @@ def update_message(
     updates: dict[str, Any],
     new_status: Optional[MessageStatus] = None,
     expected_status: Optional[MessageStatus] = None,
+    event: Optional[ReviewEvent] = None,
 ) -> bool:
     """Returns False if the message wasn't in `expected_status` (or not found)."""
     query = {"message_id": message_id}
     if expected_status is not None:
-        query["status"] = expected_status.value
-    result = _col("messages").update_one(query, _update_op(updates, new_status))
-    return result.matched_count == 1
-
-
-async def aupdate_message(
-    message_id: str,
-    updates: dict[str, Any],
-    new_status: Optional[MessageStatus] = None,
-    expected_status: Optional[MessageStatus] = None,
-) -> bool:
-    query = {"message_id": message_id}
-    if expected_status is not None:
         # Checked inside the write itself, so two doctors can't both succeed.
         query["status"] = expected_status.value
-    result = await _acol("messages").update_one(query, _update_op(updates, new_status))
+    result = _col("messages").update_one(query, _update_op(updates, new_status, event))
     return result.matched_count == 1

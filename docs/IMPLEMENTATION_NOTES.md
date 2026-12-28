@@ -335,3 +335,12 @@ right before `st.rerun()` is wiped by the rerun).
 - Evaluation labels use `{OPEN}`, `{LUNCH}`, `{CLOSE}`, `{SUNDAY_OPEN}` and `{SUNDAY_CLOSE}`, filled in for the season.
 - The doctor screen shows confirmations in a container that always exists. Otherwise the elements below
   shift and Streamlit jumps back to the first tab.
+
+## Milestone 4 (current code; where older sections differ, this one wins)
+
+- Queue logic moved from `functions.py` to `clinic.py` (`doctor_queue`, `visible_to`), because deadlines need
+  the clinic hours. It is one rule in Python instead of a rule plus a matching Mongo query.
+- Review actions are sync functions run with `run_in_threadpool`, like the rest of `clinic.py`.
+- The text box key changes when a draft is rejected; otherwise Streamlit keeps showing the old text.
+- The queue doesn't reload by itself (that would interrupt typing). `new_message_alert` is a separate fragment.
+- The patient chat is built from `entries()` with (time, number) keys. A reply is timed by `answered_at`.

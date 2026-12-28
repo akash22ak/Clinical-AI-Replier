@@ -12,7 +12,8 @@ from app import seed
 from app.clinic import AppointmentWish
 from app.data import (
     Appointment, AppointmentAction as Act, AppointmentEvent, DepartmentIn, DoctorIn, Message,
-    MessageStatus, ProposalStatus, TimeOffIn,
+    AssignIn, DoctorRespondIn, EscalateIn, MessageStatus, Priority, ProposalStatus, RejectIn, ReviewRules, TimeOffIn,
+    utcnow,
 )
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -521,3 +522,149 @@ def test_milestone_1_messages_are_upgraded(db):
     assert answer("MOVE").proposal.status == ProposalStatus.CONFIRMED  # still usable
     assert c.get_appointment(a.appointment_id).start == slot["start"]
     assert answer("OPEN").proposal.status == ProposalStatus.FAILED     # it moved meanwhile
+
+
+# --- timings for one month ----------------------------------------------------
+
+@pytest.mark.parametrize("question,hours", [
+    ("What will your weekday timings be in June?", "8 AM-12 PM"), ("how late are you open in January", "9 AM-1 PM"),
+    ("are you open in may", "8 AM-12 PM"), ("What are the summer timings?", "8 AM-12 PM"),
+])
+def test_a_question_about_one_month_gets_only_that_seasons_hours(question, hours):
+    for today in (date(2026, 12, 28), date(2026, 6, 1)):
+        text = c.clinic_timings(today, question)
+        assert hours in text and "Not current" not in text and "Current" not in text
+
+
+@pytest.mark.parametrize("question", ["May I come in now?", "May I bring my son?", "timings today and in June", "summer or winter?"])
+def test_other_questions_get_both_seasons(question):
+    assert c.clinic_timings(question=question) == c.clinic_timings()
+
+
+# --- priority queue -----------------------------------------------------------
+
+RULES = ReviewRules()
+
+
+def waiting(mid="M1", risk="LOW", doctor="D001", **fields):
+    m = Message(**{"message_id": mid, "patient_id": "P001", "text": "x", "risk": risk, "intent": "CLINIC_INFORMATION",
+                   "status": MessageStatus.HITL_PENDING, "assigned_doctor_id": doctor, "assigned_doctor_name": "Dr. X",
+                   "draft_response": "draft", **fields})
+    f.insert_message(m)
+    return m
+
+
+def test_priority():
+    of = lambda **k: c.priority_of(Message(message_id="M", patient_id="P001", text="x", **{"intent": "GENERAL_QUERY", **k}))
+    assert of(risk="HIGH") == of(risk=None) == of(risk="LOW", escalated=True) == Priority.URGENT
+    assert of(risk="MEDIUM") == of(risk="LOW", intent="PRESCRIPTION_REFILL") == Priority.SOON
+    assert of(risk="LOW") == Priority.ROUTINE
+
+
+@pytest.mark.parametrize("start,minutes,due", [
+    (ist(MONDAY, 9), 60, ist(MONDAY, 10)),
+    (ist(MONDAY, 11), 120, ist(MONDAY, 14)),                                  # over lunch
+    (ist(MONDAY, 20), 60, ist(MONDAY + timedelta(days=1), 9)),                # after closing
+    (ist(SUNDAY, 10), 120, ist(MONDAY, 9)),                                   # short Sunday
+    (ist(date(2026, 9, 30), 16), 120, ist(date(2026, 10, 1), 10)),            # into the winter hours
+])
+def test_deadlines_count_clinic_hours_only(start, minutes, due):
+    assert c.add_clinic_time(start.astimezone(timezone.utc), minutes) == due
+
+
+def test_queue_is_urgent_first_then_by_deadline():
+    long_ago = utcnow() - timedelta(days=10)
+    waiting("new-soon", "MEDIUM"), waiting("new-routine")
+    waiting("old-routine", created_at=long_ago)
+    waiting("high", "HIGH"), waiting("crashed", None, created_at=long_ago)
+    queue = c.doctor_queue("D001")
+    assert [i.message_id for i in queue] == ["crashed", "high", "old-routine", "new-soon", "new-routine"]
+    assert [i.overdue for i in queue] == [True, False, True, False, False]
+
+
+@pytest.mark.parametrize("assigned,risk,days,share,seen", [
+    ("D001", "LOW", 0, True, True), ("D002", "LOW", 0, True, False), ("D002", "MEDIUM", 0, True, False),
+    ("D002", "HIGH", 0, True, True), ("D002", None, 0, True, True), (None, "LOW", 0, True, True),
+    ("D002", "LOW", 10, True, True), ("D002", "LOW", 10, False, False),      # overdue
+])
+def test_who_sees_a_message(assigned, risk, days, share, seen):
+    c.save_review_rules(ReviewRules(share_overdue=share))
+    waiting(risk=risk, doctor=assigned, created_at=utcnow() - timedelta(days=days))
+    assert bool(c.doctor_queue("D001")) is seen
+    if not seen:  # and what they can't see they can't answer either
+        with pytest.raises(c.ForbiddenError):
+            c.answer_message("M1", DoctorRespondIn(doctor_id="D001", final_response="hi"))
+
+
+def test_review_rules_are_checked_and_saved():
+    assert c.get_review_rules() == RULES
+    changed = ReviewRules(review_intents=["SCHEDULING"], urgent_minutes=5)
+    c.save_review_rules(changed)
+    assert c.get_review_rules() == changed
+    for wrong in ({"urgent_minutes": 600}, {"review_intents": ["MEDICAL_ADVICE"]}, {"soon_minutes": 0}):
+        with pytest.raises(ValidationError):
+            ReviewRules(**wrong)
+
+
+# --- reject, escalate, hand over ----------------------------------------------
+
+def test_a_rejected_draft_is_gone_but_the_message_still_waits():
+    _, proposal = propose(Act.BOOK, department_id="dermatology")
+    waiting(proposal=proposal, appointment_request={"action": "BOOK"}, source_citations=["A"],
+            validation={"grounded": False, "unsupported_claims": ["x"]})
+    m = c.reject_draft("M1", RejectIn(doctor_id="D001", reason="Wrong information"))
+    assert (m.status, m.draft_response, m.proposal, m.appointment_request, m.validation) == (
+        MessageStatus.HITL_PENDING, None, None, None, None)
+    event, = m.review_history
+    assert (event.action, event.by, event.note, event.draft) == ("REJECT", "D001", "Wrong information", "draft")
+    with pytest.raises(c.ClinicRuleError, match="no draft"):
+        c.reject_draft("M1", RejectIn(doctor_id="D001", reason="again"))
+    m = c.answer_message("M1", DoctorRespondIn(doctor_id="D001", final_response="my own"))
+    assert m.status == MessageStatus.HITL_RESOLVED and [e.action for e in m.review_history] == ["REJECT", "EDIT"]
+
+
+@pytest.mark.parametrize("warn", [True, False])
+def test_escalation_reaches_every_doctor(warn):
+    waiting(created_at=utcnow() - timedelta(hours=1))
+    assert c.doctor_queue("D005") == []
+    m = c.escalate("M1", EscalateIn(doctor_id="D001", reason="sounds serious", warn_patient=warn), "notice")
+    assert m.patient_notice == ("notice" if warn else None)
+    item, = c.doctor_queue("D005")
+    assert item.priority == Priority.URGENT and not item.overdue  # the clock starts at the escalation
+    with pytest.raises(c.ClinicRuleError, match="already urgent"):
+        c.escalate("M1", EscalateIn(doctor_id="D005", reason="x"), "notice")
+
+
+def test_handing_over_and_taking_over():
+    waiting()
+    m = c.assign_message("M1", AssignIn(doctor_id="D001", to_doctor_id="D003", note="skin"))
+    assert (m.assigned_doctor_id, m.assigned_doctor_name) == ("D003", "Dr. Kavya Rao")
+    assert (m.review_history[0].to_name, m.review_history[0].note) == ("Dr. Kavya Rao", "skin")
+    assert c.doctor_queue("D001") == [] and len(c.doctor_queue("D003")) == 1
+    with pytest.raises(c.ForbiddenError):  # no longer theirs
+        c.assign_message("M1", AssignIn(doctor_id="D001", to_doctor_id="D002"))
+    waiting("M2", "HIGH", "D002")
+    assert c.assign_message("M2", AssignIn(doctor_id="D001", to_doctor_id="D001")).assigned_doctor_id == "D001"
+
+
+def test_nobody_gets_a_message_they_cannot_answer():
+    waiting()
+    today = datetime.now(IST).date()
+    c.add_time_off("D002", TimeOffIn(start_date=today, end_date=today))
+    c.set_doctor_active("D004", False)
+    for to, error, why in (("D001", c.ClinicRuleError, "already with"), ("D002", c.ClinicRuleError, "on leave"),
+                           ("D004", c.ForbiddenError, "not active"), ("D999", c.NotFoundError, "Unknown")):
+        with pytest.raises(error, match=why):
+            c.assign_message("M1", AssignIn(doctor_id="D001", to_doctor_id=to))
+
+
+def test_nothing_can_be_done_with_an_answered_message():
+    waiting()
+    c.answer_message("M1", DoctorRespondIn(doctor_id="D001", final_response="draft"))
+    for act in (lambda: c.reject_draft("M1", RejectIn(doctor_id="D001", reason="x")),
+                lambda: c.escalate("M1", EscalateIn(doctor_id="D001", reason="x"), "n"),
+                lambda: c.assign_message("M1", AssignIn(doctor_id="D001", to_doctor_id="D002")),
+                lambda: c.answer_message("M1", DoctorRespondIn(doctor_id="D001", final_response="x"))):
+        with pytest.raises(c.ClinicRuleError, match="already resolved"):
+            act()
+    assert [e.action for e in f.get_message("M1").review_history] == ["APPROVE"]

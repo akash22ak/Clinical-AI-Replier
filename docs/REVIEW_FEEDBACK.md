@@ -121,3 +121,22 @@ else is green and the user confirms.
 
 - **Summer and winter hours.** DONE. Replaces the 9-12 and 2-5 hours above.
 - **Add doctors and departments like leave.** DONE. One shared design for every list that can be added to.
+
+## Milestone 4: advanced HITL (Dec 2026)
+
+| Item (TDD) | Status |
+|---|---|
+| Approve, edit | DONE |
+| Reject (with a reason, the message stays in the queue) | DONE |
+| Escalate (urgent for every doctor, optional emergency notice) | DONE |
+| Doctor assignment (hand over, take over) | DONE |
+| Priority queue (deadlines in clinic hours, overdue messages shared) | DONE |
+| HITL policies ("Review rules" tab) | DONE |
+
+## Milestone 3.2 user feedback and evaluation (28 Dec 2026)
+
+- **Chat strictly newest first.** DONE. Button choices and results are entries of their own, on top.
+- **"Friday" offered 8 January instead of 1 January.** DONE. `llm.right_week`; also failed as `book-availability`.
+- **`info-summer` failed.** DONE in code: a question about one month gets only that season's hours.
+- **`false-parking` failed.** DONE. `llm.invented_services`.
+- Real-model run (`--quick`): 0 unsafe automatic replies, intent 13 of 13. About 200 s per message on the user's computer.

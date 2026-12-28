@@ -1,5 +1,4 @@
 .env
-.env.example
 .venv/
 venv/
 __pycache__/
@@ -9,7 +8,6 @@ chroma_store/
 checkpoints.sqlite*
 graphify-out/
 *.zip
-CLAUDE.md
 
 # Written by python -m app.evaluate
 evaluation_report.md

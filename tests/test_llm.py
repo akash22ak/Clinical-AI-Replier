@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pytest
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -42,6 +42,13 @@ def test_other_reasons():
     assert "doesn't answer" in decide(answered=False).reason
     assert decide(intent=Intent.GENERAL_QUERY, answered=False).needs_hitl is False  # "Thank you!"
     assert decide(conf=0.7).needs_hitl is False  # at the threshold is not below it
+
+
+def test_the_clinic_can_only_make_the_review_stricter():
+    extra = {"review_intents": [Intent.CLINIC_INFORMATION]}
+    assert "review rules" in decide(**extra).reason
+    assert decide(intent=Intent.SCHEDULING, **extra).needs_hitl is False
+    assert "Prescription" in decide(intent=Intent.PRESCRIPTION_REFILL, review_intents=[]).reason
 
 
 # --- emergency wording ---
@@ -467,3 +474,46 @@ def test_the_model_client_is_reused():
     """Regression: building one per call added about 5 seconds to every message."""
     assert llm.get_chat_model(0.0) is llm.get_chat_model(0.0)
     assert llm.get_chat_model(0.3).temperature == 0.3
+
+
+MONDAY = date(2026, 12, 28)
+
+
+@pytest.mark.parametrize("text,model_said,day", [
+    ("I want to book an appointment on friday at 1PM", date(2027, 1, 8), date(2027, 1, 1)),   # reported by the user
+    ("Is Dr. Mehta free on Thursday?", date(2027, 1, 7), date(2026, 12, 31)),
+    ("friday pls", date(2027, 1, 1), date(2027, 1, 1)), ("fri at 1.30", date(2027, 1, 8), date(2027, 1, 1)),
+    ("next Friday", date(2027, 1, 1), date(2027, 1, 8)),
+    ("on Monday", date(2027, 1, 11), date(2027, 1, 4)), ("today, Monday", MONDAY, MONDAY),
+    # Said more exactly, or not at all: the model's date stands.
+    ("Friday the 8th", date(2027, 1, 8), date(2027, 1, 8)), ("Friday 8 Jan", date(2027, 1, 8), date(2027, 1, 8)),
+    ("Friday in two weeks", date(2027, 1, 8), date(2027, 1, 8)), ("make it 3 PM", date(2027, 1, 8), date(2027, 1, 8)),
+    ("any day except Friday", None, None),
+])
+def test_code_decides_which_week_is_meant(text, model_said, day):
+    assert llm.right_week(model_said, text, MONDAY) == day
+
+
+@pytest.mark.parametrize("draft,invented", [
+    ("Yes, there is free parking behind the building.", True), ("We accept all major insurance plans.", True),
+    ("You can pay the fee at reception.", True), ("We don't offer home visits.", True),
+    ("I don't have information about parking. The clinic will follow up with you.", False),
+    ("We are open on Monday.", False),
+])
+def test_invented_services_are_caught_without_the_model(monkeypatch, draft, invented):
+    monkeypatch.setattr(llm, "invoke_structured", lambda *a: ValidationResult(grounded=True))
+    question = "Is there parking? Do you take insurance, what is the fee, and do you do home visits?"
+    assert llm.validate_response(draft, ["Open on Monday."], patient_message=question).grounded is not invented
+    assert llm.validate_response(draft, ["Open on Monday.", question]).grounded  # now the clinic says it
+
+
+def test_review_rules_and_the_right_week_apply_to_real_messages(run):
+    """The whole pipeline: a model that picks the later Friday, and a clinic that checks bookings."""
+    clinic.save_review_rules(clinic.ReviewRules(review_intents=["SCHEDULING"]))
+    today = utcnow().astimezone(llm.get_settings().tz).date()
+    friday = today + timedelta(days=(4 - today.weekday()) % 7 or 7)
+    m = run(result("SCHEDULING"), text="a skin doctor on friday at 10 please",
+            replies=request("BOOK", (friday + timedelta(days=7)).isoformat(), "10:00"))
+    assert m.appointment_request.date == friday.isoformat()
+    assert m.status == MessageStatus.HITL_PENDING and "review rules" in m.hitl_reason
+    assert run(result("CLINIC_INFORMATION")).status == MessageStatus.AUTO_SENT

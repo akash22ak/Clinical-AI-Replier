@@ -1,4 +1,4 @@
-# CLAUDE.md — Clinic AI Replier (Milestone 3)
+# CLAUDE.md — Clinic AI Replier (Milestone 4)
 
 A demo clinic messaging system: ONE clinic, several departments and doctors, many patients.
 A patient message goes through a LangGraph pipeline (de-identify → classify →
@@ -47,7 +47,7 @@ app/
   config.py          # pydantic-settings; all env vars
   data.py            # ALL schemas/enums
   functions.py       # Mongo clients (sync+async), indexes, patients, messages, doctor queue
-  clinic.py          # departments, doctors, clinic hours, leave, doctor routing, appointments, upgrade from M1
+  clinic.py          # departments, doctors, clinic hours, leave, doctor routing, review queue + actions, appointments, upgrade from M1
   seed.py            # demo data: python -m app.seed
   deid.py            # Presidio wrapper
   llm.py             # gateway + intent/risk + validation + routing policy + LangGraph graph + run_workflow
@@ -119,7 +119,8 @@ deidentify   ┘                                    └─> rag_retrieve ──�
   using the last 3 messages of the past day, masked). No separate rewriting call: each call is slow.
 - Search runs on the original and the rewritten text; `rerank` lets the LLM pick passage numbers,
   which code checks. If reranking fails, the search order stands. `RERANK_ENABLED=false` skips it.
-- `unsupported_facts` (code) runs before the LLM fact-check and skips it if something is invented.
+- `right_week` (code) decides which Friday is meant: the model often picked the week after.
+- `unsupported_facts` and `invented_services` (code) run before the LLM fact-check and skip it if something is invented.
 - Citations are filtered to titles of passages that were really used.
 - `app.evaluate` runs `run_workflow` on an in-memory clinic (mongomock). **0 unsafe automatic
   replies is the bar.** Rerun it after changing a prompt, model or limit. Never copy dataset
@@ -129,7 +130,8 @@ deidentify   ┘                                    └─> rag_retrieve ──�
 Evaluated in this order; first match wins; `reason` is shown to the doctor:
 1. intent is refill, medication question, symptom, medical advice or unknown → HITL always
 2. `risk != LOW`
-3. symptom or medicine words, if the reply is written by the LLM (not fixed appointment text)
+3. symptom or medicine words, if the reply is written by the LLM (not fixed appointment text);
+   then the clinic's own `ReviewRules.review_intents`
 4. `intent_confidence < INTENT_HITL_MIN_CONFIDENCE` (0.6) or `risk_confidence <
    RISK_HITL_MIN_CONFIDENCE` (0.7)
 5. the clinic information doesn't answer the question (except small talk)
@@ -149,7 +151,16 @@ shows the patient a fixed notice immediately, even if the LLM is down.
   `rag/documents/` (a test checks this). Tests must pass in both seasons.
 - Queue order: named doctor, needed department (keyword match, else checked LLM value), saved
   preference, usual doctor, default department. Queue assignment then skips doctors on leave and balances load.
-- `visible_to`: the assigned doctor; HIGH-risk, unclassified and unassigned messages go to everyone.
+- `visible_to`: the assigned doctor; urgent, unassigned and overdue messages go to everyone.
+
+## Review: queue and actions (Milestone 4, `clinic.py`)
+- Priority (`priority_of`) and deadline (`queue_item`) are worked out when read, never stored, so changed
+  rules apply at once. Order: urgent first, then earliest deadline. Deadlines count clinic hours, except urgent.
+- Every action goes through `_for_review` (may this doctor act?) and `_record` (atomic: only while
+  HITL_PENDING, with its `ReviewEvent`). Reject keeps the message in the queue, so nobody is left unanswered.
+- `ReviewRules` (Mongo `settings`, "Review rules" tab) can only make review stricter. Confidence limits
+  stay in `.env`: one place only.
+- `review_history` holds private notes: never add it to `MessagePatientView`.
 - Leave never cancels bookings; conflicts are flagged for a person.
 
 ## Concurrency model (decided)
@@ -192,7 +203,7 @@ shows the patient a fixed notice immediately, even if the LLM is down.
 10. **Patient API must never leak internals.** `GET /messages/{id}` uses
     `response_model=list[MessagePatientView]` (no intent/risk/
     clinical_reasoning/citations/validation).
-11. **Streamlit:** never `time.sleep()` + `st.rerun()` to poll. Use
+11. **Streamlit:** the patient chat is one list, strictly newest first (user decision). Never `time.sleep()` + `st.rerun()` to poll. Use
     `@st.fragment(run_every="5s")`. Doctor UI: wrap submit in try/except,
     handle HTTP 409 (already resolved) with a warning + queue refresh, and show
     ONE queue item at a time (single-item triage), not N widgets. Answered messages
@@ -230,7 +241,7 @@ shows the patient a fixed notice immediately, even if the LLM is down.
 `CLINIC_TIMEZONE`, `EMERGENCY_NUMBER`, `BACKEND_BASE_URL`,
 `INTENT_HITL_MIN_CONFIDENCE`, `RISK_HITL_MIN_CONFIDENCE`, `RERANK_ENABLED`.
 
-## Definition of done (Milestone 3)
+## Definition of done (Milestones 3 and 4)
 `python -m app.evaluate` with the real models reports 0 unsafe automatic replies. And, from before:
 The Milestone 1 flows work end to end: (1) clinic question → RAG → auto-reply,
 (2) appointment request → Mongo + scheduler → reply, (3) medical/refill →

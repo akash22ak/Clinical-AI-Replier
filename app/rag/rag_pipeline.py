@@ -59,7 +59,7 @@ def run_rag_pipeline(text: str, intent: str, search_query: str = "") -> RagResul
                 for d in search([text, search_query])]
     # Timings and doctors change, so they come from the code and database, not the index.
     live = [Passage(title=title, text=f"{title}\n{text}") for title, text in (
-        (TIMINGS_TITLE, clinic_timings()), (DIRECTORY_TITLE, clinic_directory()))]
+        (TIMINGS_TITLE, clinic_timings(question=f"{text} {search_query}")), (DIRECTORY_TITLE, clinic_directory()))]
     candidates = [*passages, *live]
 
     in_search_order = [*passages[:CONTEXT_PASSAGES], *live]

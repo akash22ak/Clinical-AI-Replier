@@ -22,17 +22,28 @@ from app.data import (
     AppointmentEvent,
     AppointmentProposal,
     AppointmentStatus,
+    AssignIn,
     Department,
     DepartmentIn,
     Doctor,
     DoctorAppointmentView,
     DoctorIn,
     DoctorPublicView,
+    DoctorRespondIn,
+    EscalateIn,
     FollowUp,
     Message,
     MessageStatus,
+    OPTIONAL_REVIEW,
     OfferOption,
+    Priority,
     ProposalStatus,
+    QueueItem,
+    RejectIn,
+    ReviewAction,
+    ReviewEvent,
+    ReviewRules,
+    RiskLevel,
     Sender,
     TimeOff,
     TimeOffIn,
@@ -81,6 +92,10 @@ class NotFoundError(LookupError):
 
 class ClinicRuleError(ValueError):
     """A valid request the clinic's rules don't allow. The API answers 409."""
+
+
+class ForbiddenError(PermissionError):
+    """Not this doctor's to do. The API answers 403."""
 
 
 # --- Departments -------------------------------------------------------------
@@ -147,6 +162,13 @@ def get_doctor(doctor_id: str) -> Doctor:
     return Doctor(**doc)
 
 
+def active_doctor(doctor_id: str) -> Doctor:
+    doctor = get_doctor(doctor_id)
+    if not doctor.active:
+        raise ForbiddenError(f"{doctor.name} is not active.")
+    return doctor
+
+
 def _checked_doctor_fields(payload: DoctorIn, doctor_id: Optional[str] = None) -> dict:
     if payload.department_id not in {d.department_id for d in list_departments()}:
         raise NotFoundError(f"Unknown department_id {payload.department_id}")
@@ -196,8 +218,10 @@ def set_doctor_active(doctor_id: str, active: bool) -> Doctor:
             {"status": MessageStatus.HITL_PENDING.value, "assigned_doctor_id": doctor_id}, NO_ID)
         for doc in list(waiting):
             new = assign_doctor(doc["patient_id"], [], doc.get("department_id") or doctor.department_id)
-            update_message(doc["message_id"], assignment_fields(new),
-                           expected_status=MessageStatus.HITL_PENDING)
+            update_message(
+                doc["message_id"], assignment_fields(new), expected_status=MessageStatus.HITL_PENDING,
+                event=ReviewEvent(action=ReviewAction.ASSIGN, by_name="The system", note=f"{doctor.name} is not active",
+                                  to_name=new.name if new else None))
     return changed
 
 
@@ -250,13 +274,42 @@ def _lunch(season: Season) -> str:
     return f"Lunch break {_hour(start)}-{_hour(end)}, not on Sunday."
 
 
-def clinic_timings(today: Optional[date] = None) -> str:
+_MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september",
+           "october", "november", "december"]
+
+
+def _season_asked(question: str) -> Optional[tuple[str, Season]]:
+    """("June", SUMMER) if the question is only about that month or season."""
+    if re.search(r"\b(now|today|tomorrow|current(ly)?|this\s+week)\b", question, re.IGNORECASE):
+        return None
+    found = {}
+    for number, month in enumerate(_MONTHS, 1):
+        # "May I come in?" isn't about the month.
+        before = r"(?:in|during|from|until|till|by|for|of|next|this)\s+" if month == "may" else ""
+        if re.search(rf"\b{before}{month}\b", question, re.IGNORECASE):
+            found[month.capitalize()] = season_on(date(2000, number, 1))
+    for season in (SUMMER, WINTER):
+        if re.search(rf"\b{season.name}\b", question, re.IGNORECASE):
+            found[season.name.lower()] = season
+    return next(iter(found.items())) if len({s.name for s in found.values()}) == 1 else None
+
+
+def clinic_timings(today: Optional[date] = None, question: str = "") -> str:
     """
     Written from the hours above, so replies can't disagree with the bookings.
-    The current season comes first and is marked, so a small model picks it.
+    The current season comes first and is marked, so a small model picks it. If
+    the question names a month, code picks the season and only that is given.
     """
     now = season_on(today or _today())
     other = SUMMER if now is WINTER else WINTER
+    if asked := _season_asked(question):
+        when, season = asked
+        return "\n".join([
+            f"Timings in {when} ({season.name.lower()} timings, {season.months}): "
+            f"{season_hours(season)}. {_lunch(season)}",
+            f"This is the full answer to a question about the timings in {when}.",
+            "The clinic is closed at all other times. All doctors work these hours, except on leave.",
+        ])
     return "\n".join([
         f"Current timings ({now.name.lower()}, {now.months}): {season_hours(now)}. {_lunch(now)}",
         f"Not current. Only for dates in {other.name.lower()} ({other.months}): {season_hours(other)}. {_lunch(other)}",
@@ -449,6 +502,160 @@ def assignment_fields(doctor: Optional[Doctor]) -> dict:
         "assigned_doctor_id": doctor.doctor_id if doctor else None,
         "assigned_doctor_name": doctor.name if doctor else None,
     }
+
+
+# --- Review rules and priority queue -----------------------------------------
+
+_RULES_KEY = {"key": "review_rules"}
+RESOLVED = "That message was already resolved."
+
+
+def get_review_rules() -> ReviewRules:
+    doc = _col("settings").find_one(_RULES_KEY, NO_ID)
+    return ReviewRules(**doc["value"]) if doc else ReviewRules()
+
+
+def save_review_rules(rules: ReviewRules) -> ReviewRules:
+    _col("settings").update_one(_RULES_KEY, {"$set": {"value": rules.model_dump(mode="json")}}, upsert=True)
+    return rules
+
+
+def priority_of(message: Message) -> Priority:
+    if message.escalated or message.risk in (RiskLevel.HIGH, None):  # None: never assessed
+        return Priority.URGENT
+    if message.risk == RiskLevel.MEDIUM or message.intent not in OPTIONAL_REVIEW:
+        return Priority.SOON
+    return Priority.ROUTINE
+
+
+def add_clinic_time(start: datetime, minutes: int) -> datetime:
+    """Counts opening hours only, or every message from the evening is overdue by the morning."""
+    tz, left = get_settings().tz, timedelta(minutes=minutes)
+    start = start.astimezone(tz)
+    day = start.date()
+    while True:
+        for opens, closes in season_on(day).week[day.weekday()]:
+            begin = max(start, datetime.combine(day, time(opens), tzinfo=tz))
+            end = datetime.combine(day, time(closes), tzinfo=tz)
+            if begin < end:
+                if begin + left <= end:
+                    return begin + left
+                left -= end - begin
+        day += timedelta(days=1)
+
+
+def queue_item(message: Message, rules: ReviewRules, now: Optional[datetime] = None) -> QueueItem:
+    priority = priority_of(message)
+    if priority == Priority.URGENT:
+        raised = [e.at for e in message.review_history if e.action == ReviewAction.ESCALATE]
+        due = (raised[-1] if raised else message.created_at) + timedelta(minutes=rules.urgent_minutes)
+    else:
+        due = add_clinic_time(message.created_at, rules.soon_minutes if priority == Priority.SOON
+                              else rules.routine_minutes)
+    return QueueItem(**message.model_dump(), priority=priority, due_at=due, overdue=due < (now or utcnow()))
+
+
+def visible_to(item: QueueItem, doctor_id: str, rules: ReviewRules) -> bool:
+    """
+    A doctor sees their own messages, plus everything urgent, unassigned or
+    overdue: those must not wait for one particular doctor to come online.
+    """
+    return (item.assigned_doctor_id in (doctor_id, None) or item.priority == Priority.URGENT
+            or (item.overdue and rules.share_overdue))
+
+
+def doctor_queue(doctor_id: str) -> list[QueueItem]:
+    """
+    Urgent first, then whatever must be answered soonest. Ordering by deadline
+    rather than by priority alone means a routine message can't wait forever.
+    """
+    active_doctor(doctor_id)
+    rules, now = get_review_rules(), utcnow()
+    waiting = _col("messages").find({"status": MessageStatus.HITL_PENDING.value}, NO_ID)
+    items = [queue_item(Message(**d), rules, now) for d in waiting]
+    return sorted((i for i in items if visible_to(i, doctor_id, rules)),
+                  key=lambda i: (i.priority != Priority.URGENT, i.due_at))
+
+
+# --- What a doctor can do with a waiting message -----------------------------
+
+def _for_review(message_id: str, doctor_id: str) -> tuple[Message, Doctor]:
+    doctor, message = active_doctor(doctor_id), get_message(message_id)
+    if message is None:
+        raise NotFoundError(f"Unknown message_id {message_id}")
+    if message.status != MessageStatus.HITL_PENDING:
+        raise ClinicRuleError(RESOLVED)
+    rules = get_review_rules()
+    if not visible_to(queue_item(message, rules), doctor_id, rules):
+        raise ForbiddenError(f"This message is assigned to {message.assigned_doctor_name}.")
+    return message, doctor
+
+
+def _record(
+    message_id: str, doctor: Doctor, action: ReviewAction, updates: dict,
+    new_status: Optional[MessageStatus] = None, **details,
+) -> Message:
+    event = ReviewEvent(action=action, by=doctor.doctor_id, by_name=doctor.name, **details)
+    if not update_message(message_id, updates, new_status=new_status,
+                          expected_status=MessageStatus.HITL_PENDING, event=event):
+        raise ClinicRuleError(RESOLVED)  # someone else was faster
+    return get_message(message_id)
+
+
+def answer_message(message_id: str, payload: DoctorRespondIn) -> Message:
+    """Approve the draft, or send the doctor's own words."""
+    message, doctor = _for_review(message_id, payload.doctor_id)
+    edited = payload.final_response != (message.draft_response or "").strip()
+    updates = {
+        "final_response": payload.final_response,
+        "resolved_by": doctor.doctor_id,
+        # Urgent messages can be answered by any doctor; show who really did.
+        **assignment_fields(doctor),
+        "edited": edited,
+    }
+    if edited:
+        # Edited text may contradict the offer or question, so remove its buttons.
+        updates |= {"proposal": None, "appointment_request": None}
+    return _record(message_id, doctor, ReviewAction.EDIT if edited else ReviewAction.APPROVE,
+                   updates, MessageStatus.HITL_RESOLVED)
+
+
+def reject_draft(message_id: str, payload: RejectIn) -> Message:
+    """
+    Throws the draft away with everything that came with it. The message stays
+    in the queue: rejecting a bad draft must not leave the patient unanswered.
+    """
+    message, doctor = _for_review(message_id, payload.doctor_id)
+    if not message.draft_response:
+        raise ClinicRuleError("There is no draft to reject.")
+    return _record(
+        message_id, doctor, ReviewAction.REJECT,
+        {"draft_response": None, "proposal": None, "appointment_request": None,
+         "source_citations": [], "validation": None},
+        note=payload.reason, draft=message.draft_response)
+
+
+def escalate(message_id: str, payload: EscalateIn, notice: str) -> Message:
+    """Makes a message urgent: first in every doctor's queue."""
+    message, doctor = _for_review(message_id, payload.doctor_id)
+    if priority_of(message) == Priority.URGENT:
+        raise ClinicRuleError("This message is already urgent and shown to every doctor.")
+    return _record(
+        message_id, doctor, ReviewAction.ESCALATE,
+        {"escalated": True} | ({"patient_notice": notice} if payload.warn_patient else {}),
+        note=payload.reason)
+
+
+def assign_message(message_id: str, payload: AssignIn) -> Message:
+    """Hand over to a colleague, or take over a message that is shown to everyone."""
+    message, doctor = _for_review(message_id, payload.doctor_id)
+    to = active_doctor(payload.to_doctor_id)
+    if to.doctor_id == message.assigned_doctor_id:
+        raise ClinicRuleError(f"This message is already with {to.name}.")
+    if on_leave(to, _today()):
+        raise ClinicRuleError(f"{to.name} is on leave today. Please choose someone else.")
+    return _record(message_id, doctor, ReviewAction.ASSIGN, assignment_fields(to),
+                   to_name=to.name, note=payload.note)
 
 
 # --- Availability ------------------------------------------------------------

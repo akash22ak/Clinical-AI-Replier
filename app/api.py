@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from app import clinic
 from app.config import get_settings
 from app.data import (
+    AssignIn,
     Department,
     DepartmentIn,
     Doctor,
@@ -23,28 +24,27 @@ from app.data import (
     DoctorIn,
     DoctorPublicView,
     DoctorRespondIn,
+    EscalateIn,
     Message,
     MessageIn,
     MessagePatientView,
-    MessageStatus,
     PreferenceIn,
     ProposalReplyIn,
+    QueueItem,
+    RejectIn,
+    ReviewRules,
     TimeOffIn,
 )
 from app.functions import (
     aget_answered_messages,
-    aget_hitl_queue,
-    aget_message,
     aget_messages_for_patient,
     aget_patient,
     ainsert_message,
-    aupdate_message,
     ensure_indexes,
     get_async_client,
     get_client,
     new_message_id,
     set_patient_preference,
-    visible_to,
 )
 from app.llm import emergency_notice, has_red_flag, run_workflow
 
@@ -62,7 +62,7 @@ async def lifespan(app: FastAPI):
     await get_async_client().close()
 
 
-app = FastAPI(title="Clinic AI Replier - Milestone 3", lifespan=lifespan)
+app = FastAPI(title="Clinic AI Replier - Milestone 4", lifespan=lifespan)
 
 
 @app.exception_handler(clinic.NotFoundError)
@@ -73,6 +73,11 @@ async def _not_found(_: Request, exc: clinic.NotFoundError) -> JSONResponse:
 @app.exception_handler(clinic.ClinicRuleError)
 async def _rule_broken(_: Request, exc: clinic.ClinicRuleError) -> JSONResponse:
     return JSONResponse({"detail": str(exc)}, status_code=409)
+
+
+@app.exception_handler(clinic.ForbiddenError)
+async def _forbidden(_: Request, exc: clinic.ForbiddenError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=403)
 
 
 def _check_dependencies() -> dict[str, str]:
@@ -105,7 +110,7 @@ async def health() -> dict:
     checks = await run_in_threadpool(_check_dependencies)
     ok = all(value == "ok" for value in checks.values())
     # The version shows at a glance whether an old backend is still running.
-    return {"status": "ok" if ok else "degraded", "version": "milestone 3.2", "checks": checks}
+    return {"status": "ok" if ok else "degraded", "version": "milestone 4", "checks": checks}
 
 
 async def _require_patient(patient_id: str) -> None:
@@ -145,53 +150,49 @@ async def reply_to_proposal(message_id: str, payload: ProposalReplyIn) -> Messag
     return MessagePatientView.from_message(message)
 
 
-def _require_active_doctor(doctor_id: str) -> Doctor:
-    doctor = clinic.get_doctor(doctor_id)
-    if not doctor.active:
-        raise HTTPException(403, f"{doctor.name} is not active.")
-    return doctor
-
+# --- Review: the queue and what a doctor can do with a message ----------------
 
 @app.get("/doctor/queue")
-async def doctor_queue(doctor_id: str) -> list[Message]:
-    """This doctor's messages, plus urgent and unassigned ones from anyone."""
-    await run_in_threadpool(_require_active_doctor, doctor_id)
-    return await aget_hitl_queue(doctor_id)
+async def doctor_queue(doctor_id: str) -> list[QueueItem]:
+    """This doctor's messages, plus urgent, unassigned and overdue ones from anyone."""
+    return await run_in_threadpool(clinic.doctor_queue, doctor_id)
 
 
 @app.get("/doctor/answered")
 async def doctor_answered(doctor_id: str) -> list[Message]:
     """The latest messages this doctor answered."""
-    await run_in_threadpool(_require_active_doctor, doctor_id)
+    await run_in_threadpool(clinic.active_doctor, doctor_id)
     return await aget_answered_messages(doctor_id)
 
 
 @app.post("/doctor/respond/{message_id}")
 async def doctor_respond(message_id: str, payload: DoctorRespondIn) -> Message:
-    doctor = await run_in_threadpool(_require_active_doctor, payload.doctor_id)
-    message = await aget_message(message_id)
-    if message is None:
-        raise HTTPException(404, f"Unknown message_id {message_id}")
-    if not visible_to(message, payload.doctor_id):
-        raise HTTPException(403, f"This message is assigned to {message.assigned_doctor_name}.")
+    return await run_in_threadpool(clinic.answer_message, message_id, payload)
 
-    edited = payload.final_response != (message.draft_response or "").strip()
-    updates = {
-        "final_response": payload.final_response,
-        "resolved_by": payload.doctor_id,
-        # Urgent messages can be answered by any doctor; show who really did.
-        **clinic.assignment_fields(doctor),
-        "edited": edited,
-    }
-    if edited:
-        # Edited text may contradict the offer or question, so remove its buttons.
-        updates |= {"proposal": None, "appointment_request": None}
-    if not await aupdate_message(
-        message_id, updates,
-        new_status=MessageStatus.HITL_RESOLVED, expected_status=MessageStatus.HITL_PENDING,
-    ):
-        raise HTTPException(409, "This message has already been resolved.")
-    return await aget_message(message_id)
+
+@app.post("/doctor/reject/{message_id}")
+async def doctor_reject(message_id: str, payload: RejectIn) -> Message:
+    return await run_in_threadpool(clinic.reject_draft, message_id, payload)
+
+
+@app.post("/doctor/escalate/{message_id}")
+async def doctor_escalate(message_id: str, payload: EscalateIn) -> Message:
+    return await run_in_threadpool(clinic.escalate, message_id, payload, emergency_notice())
+
+
+@app.post("/doctor/assign/{message_id}")
+async def doctor_assign(message_id: str, payload: AssignIn) -> Message:
+    return await run_in_threadpool(clinic.assign_message, message_id, payload)
+
+
+@app.get("/review-rules")
+async def review_rules() -> ReviewRules:
+    return await run_in_threadpool(clinic.get_review_rules)
+
+
+@app.put("/review-rules")
+async def change_review_rules(payload: ReviewRules) -> ReviewRules:
+    return await run_in_threadpool(clinic.save_review_rules, payload)
 
 
 # --- Clinic setup: departments, doctors, leave ------------------------------
@@ -261,7 +262,7 @@ async def get_preference(patient_id: str) -> PreferenceIn:
 async def set_preference(patient_id: str, payload: PreferenceIn) -> PreferenceIn:
     await _require_patient(patient_id)
     if payload.doctor_id:
-        await run_in_threadpool(_require_active_doctor, payload.doctor_id)
+        await run_in_threadpool(clinic.active_doctor, payload.doctor_id)
         payload.department_id = None  # the doctor already implies it
     elif payload.department_id:
         known = await run_in_threadpool(clinic.list_departments)

@@ -3,7 +3,8 @@ Doctor and clinic staff dashboard:
     streamlit run streamlit_doctor.py --server.port 8502
 
 Tabs: messages (left: the queue, one at a time, most urgent first; right: what
-this doctor already answered), appointments, leave, doctors and departments.
+this doctor already answered), appointments, leave, doctors, departments and
+review rules.
 """
 from datetime import date, datetime
 
@@ -83,6 +84,11 @@ def list_item(title: str, detail: str = "", **buttons: str) -> str | None:
 
 # --- Review queue ------------------------------------------------------------
 
+PRIORITY = {"URGENT": "🔴 Urgent", "SOON": "🟠 Soon", "ROUTINE": "🟢 Routine"}
+REJECT_REASONS = ["Wrong information", "Not safe to send", "Doesn't answer the question",
+                  "Unclear or wrong tone", "Other"]
+
+
 def move(step: int) -> None:
     st.session_state["idx"] = st.session_state.get("idx", 0) + step
 
@@ -96,20 +102,86 @@ def submit(message_id: str, text: str) -> None:
         if e.response is None or e.response.status_code != 409:
             st.error(f"Nothing was sent. {explain(e)}")
             return
-        st.session_state["flash"] = ("warning", "That message was already resolved.")
+        st.session_state["flash"] = ("warning", explain(e))
     st.rerun()
 
 
-def queue_section() -> None:
+@st.dialog("Reject the draft")
+def reject_dialog(mid: str) -> None:
+    st.caption("The draft is thrown away. The message stays here until you write an answer.")
+    with st.form(f"reject_{mid}", border=False):
+        why = st.selectbox("What is wrong with it?", REJECT_REASONS)
+        note = st.text_input("Details (optional)", max_chars=200)
+        if st.form_submit_button("Reject draft", type="primary"):
+            save("Draft rejected. Please write your own answer.", "POST", f"/doctor/reject/{mid}",
+                 json={"doctor_id": doctor_id, "reason": f"{why}: {note.strip()}" if note.strip() else why})
+
+
+@st.dialog("Escalate this message")
+def escalate_dialog(mid: str) -> None:
+    st.caption("It becomes urgent: first in every doctor's queue, until somebody answers it.")
+    with st.form(f"escalate_{mid}", border=False):
+        reason = st.text_input("Why is it urgent?", max_chars=300)
+        warn = st.checkbox("Show the patient the emergency notice now", value=True)
+        if st.form_submit_button("Make it urgent", type="primary"):
+            if reason.strip():
+                save("Escalated to every doctor.", "POST", f"/doctor/escalate/{mid}",
+                     json={"doctor_id": doctor_id, "reason": reason, "warn_patient": warn})
+            else:
+                st.error("Please say why, so your colleagues understand.")
+
+
+@st.dialog("Hand over to a colleague")
+def assign_dialog(m: dict) -> None:
+    names = {d["department_id"]: d["name"] for d in departments}
+    others = {i: f"{d['name']} ({names.get(d['department_id'], '?')})" for i, d in active.items()
+              if i not in (doctor_id, m.get("assigned_doctor_id"))}
+    if not others:
+        st.info("There is nobody else to hand over to.")
+        return
+    with st.form(f"assign_{m['message_id']}", border=False):
+        to = st.selectbox("Doctor", list(others), format_func=others.get)
+        note = st.text_input("Note for the doctor (optional)", max_chars=300)
+        if st.form_submit_button("Hand over", type="primary"):
+            save(f"Handed over to {active[to]['name']}.", "POST", f"/doctor/assign/{m['message_id']}",
+                 json={"doctor_id": doctor_id, "to_doctor_id": to, "note": note})
+
+
+def review_line(e: dict) -> str:
+    """One step of the review, for the doctors."""
+    did = {"APPROVE": "approved the draft", "EDIT": "wrote the answer", "REJECT": "rejected the draft",
+           "ESCALATE": "escalated this", "ASSIGN": f"handed this to {e.get('to_name') or 'everyone'}"}[e["action"]]
+    return f"{local(e['at']):%d %b, %H:%M} · {e['by_name']} {did}" + (f": {e['note']}" if e["note"] else "")
+
+
+def load_queue() -> list[dict] | None:
     try:
-        queue = call("GET", "/doctor/queue", params={"doctor_id": doctor_id})
+        return call("GET", "/doctor/queue", params={"doctor_id": doctor_id})
     except requests.RequestException as e:
         st.error(f"Could not load the queue. {explain(e)}")
-        return
+        return None
+
+
+# Only this line refreshes by itself: reloading the queue would interrupt typing.
+@st.fragment(run_every="15s")
+def new_message_alert(known: list[str]) -> None:
+    try:
+        new = [m for m in call("GET", "/doctor/queue", params={"doctor_id": doctor_id})
+               if m["message_id"] not in known]
+    except requests.RequestException:
+        return  # the next refresh says what is wrong
+    if new:
+        urgent = sum(m["priority"] == "URGENT" for m in new)
+        st.info(f"{len(new)} new in your queue" + (f", **{urgent} urgent**" if urgent else "")
+                + ". Press Refresh to see them.", icon="🔔")
+
+
+def queue_section(queue: list[dict]) -> None:
     if not queue:
         st.info("No messages waiting for review.")
         return
-    st.caption(f"{len(queue)} waiting")
+    urgent, late = sum(m["priority"] == "URGENT" for m in queue), sum(m["overdue"] for m in queue)
+    st.caption(f"{len(queue)} waiting" + (f" · {urgent} urgent" if urgent else "") + (f" · {late} overdue" if late else ""))
 
     idx = st.session_state["idx"] = min(max(st.session_state.get("idx", 0), 0), len(queue) - 1)
     m = queue[idx]
@@ -121,6 +193,8 @@ def queue_section() -> None:
     skip.button("Skip →", on_click=move, args=(1,), disabled=idx == len(queue) - 1)
 
     with st.container(border=True):
+        due = f"answer by {local(m['due_at']):%a %d %b, %H:%M}"
+        st.markdown(f"**{PRIORITY[m['priority']]}** · " + (f"⏰ **Overdue**, {due}" if m["overdue"] else due))
         # A message that failed before classification has no risk or confidence.
         confidence = m.get("risk_confidence")
         risk = m.get("risk") or "not assessed"
@@ -128,9 +202,15 @@ def queue_section() -> None:
         st.markdown(f"**Patient:** {m['patient_id']} | **Intent:** {m.get('intent') or 'not assessed'}"
                     f" | **Risk:** {risk}")
         if m.get("assigned_doctor_id") != doctor_id:
-            st.info(f"Assigned to {m.get('assigned_doctor_name') or 'no one'}. "
-                    "Urgent and unassigned messages are shown to every doctor.")
+            info, take = st.columns([3, 1], vertical_alignment="center")
+            info.info(f"Assigned to {m.get('assigned_doctor_name') or 'no one'}. "
+                      "Urgent, overdue and unassigned messages are shown to every doctor.")
+            if take.button("Take over", key=f"take_{mid}", use_container_width=True):
+                save("This message is now yours.", "POST", f"/doctor/assign/{mid}",
+                     json={"doctor_id": doctor_id, "to_doctor_id": doctor_id})
         st.warning(f"**Why this needs a doctor:** {m.get('hitl_reason') or 'not recorded'}")
+        for e in m["review_history"]:
+            st.text(review_line(e))
         st.markdown("**Patient message**")
         st.text(m["text"])
 
@@ -149,13 +229,25 @@ def queue_section() -> None:
             if m.get("source_citations"):
                 st.caption("Sources: " + ", ".join(m["source_citations"]))
 
-        text = st.text_area("Response to send", value=m.get("draft_response") or "",
-                            key=f"resp_{mid}", height=150, max_chars=2000)
+        draft = m.get("draft_response") or ""
+        # A new key once the draft is rejected, or the box would keep the old text.
+        text = st.text_area("Response to send", value=draft, height=150, max_chars=2000,
+                            key=f"resp_{mid}" + ("" if draft else "_own"))
         if m.get("proposal"):
             st.caption("Sent unchanged, the patient can confirm this appointment offer. "
                        "Editing the text removes the offer.")
-        if st.button("✅ Approve & send", key=f"send_{mid}", type="primary", disabled=not text.strip()):
+        if st.button("✅ Approve & send" if draft else "✅ Send answer", key=f"send_{mid}", type="primary",
+                       disabled=not text.strip(), use_container_width=True):
             submit(mid, text)
+        reject, up, over = st.columns(3)
+        if reject.button("Reject", key=f"reject_{mid}", disabled=not draft, use_container_width=True,
+                         help="Throw this draft away and write your own answer"):
+            reject_dialog(mid)
+        if up.button("Escalate", key=f"escalate_{mid}", disabled=m["priority"] == "URGENT",
+                     use_container_width=True, help="Make it urgent for every doctor"):
+            escalate_dialog(mid)
+        if over.button("Hand over", key=f"assign_{mid}", use_container_width=True, help="Give it to another doctor"):
+            assign_dialog(m)
 
 
 # --- Answered messages -------------------------------------------------------
@@ -181,6 +273,8 @@ def answered_section() -> None:
             st.text(m["text"])
             st.caption("Your answer" + (" (you edited the AI draft)" if m["edited"] and m.get("draft_response") else ""))
             st.text(m["final_response"])
+            for e in m["review_history"][:-1]:  # the last step is the answer itself
+                st.caption(review_line(e))
             for f in m["follow_ups"]:  # the patient's reply to an appointment offer
                 st.caption(f"{'Patient' if f['sender'] == 'PATIENT' else 'Clinic'}, {local(f['at']):%d %b, %H:%M}")
                 st.text(f["text"])
@@ -188,10 +282,14 @@ def answered_section() -> None:
 
 def messages_tab() -> None:
     st.button("🔄 Refresh")
+    queue = load_queue()
+    if queue is not None:
+        new_message_alert([m["message_id"] for m in queue])
     left, right = st.columns(2, gap="large")
     with left:
         st.subheader("📥 In queue")
-        queue_section()
+        if queue is not None:
+            queue_section(queue)
     with right:
         st.subheader("✅ Answered")
         answered_section()
@@ -307,6 +405,39 @@ def departments_tab() -> None:
         list_item(f"**{d['name']}** · {', '.join(working) or 'no doctors yet'}", d["description"])
 
 
+# --- Review rules -------------------------------------------------------------
+
+KINDS = {"SCHEDULING": "Bookings and changes", "CANCELLATION": "Cancellations",
+         "CLINIC_INFORMATION": "Questions about the clinic", "GENERAL_QUERY": "Greetings and thanks"}
+
+
+def rules_tab() -> None:
+    st.subheader("Review rules")
+    try:
+        rules = call("GET", "/review-rules")
+    except requests.RequestException as e:
+        st.error(explain(e))
+        return
+    st.info("These always go to a doctor and can't be switched off: refills, medicine questions, symptoms, medical "
+            "advice, unclear messages, anything risky, and answers the AI isn't sure about.")
+    with st.form("rules"):
+        kinds = st.multiselect("Also send these to a doctor", list(KINDS), default=rules["review_intents"],
+                               format_func=KINDS.get, help="Choose all four to pause automatic replies.")
+        st.markdown("**Time to answer**")
+        urgent, soon, routine = st.columns(3)
+        minutes = urgent.number_input("🔴 Urgent (minutes)", 1, 1440, rules["urgent_minutes"])
+        hours = soon.number_input("🟠 Soon (clinic hours)", 0.5, 168.0, rules["soon_minutes"] / 60, 0.5)
+        longest = routine.number_input("🟢 Routine (clinic hours)", 0.5, 168.0, rules["routine_minutes"] / 60, 0.5)
+        st.caption("Clinic hours leave out nights and lunch. The queue shows the earliest deadline first.")
+        share = st.checkbox("Show overdue messages to every doctor", value=rules["share_overdue"])
+        if st.form_submit_button("Update rules", type="primary"):
+            save("Review rules saved.", "PUT", "/review-rules", json={
+                "review_intents": kinds, "urgent_minutes": minutes, "soon_minutes": round(hours * 60),
+                "routine_minutes": round(longest * 60), "share_overdue": share})
+    st.caption(f"Confidence limits: intent {settings.intent_hitl_min_confidence}, risk "
+               f"{settings.risk_hitl_min_confidence}. Change them in the .env file.")
+
+
 # --- Page --------------------------------------------------------------------
 
 try:
@@ -326,7 +457,7 @@ doctor_id = st.selectbox("Doctor", list(active), format_func=lambda i: f"{active
 doctor = active[doctor_id]
 
 PAGES = {"Messages": messages_tab, "Appointments": appointments_tab, "Leave": leave_tab,
-         "Doctors": doctors_tab, "Departments": departments_tab}
+         "Doctors": doctors_tab, "Departments": departments_tab, "Review rules": rules_tab}
 for tab, show in zip(st.tabs(list(PAGES)), PAGES.values()):
     with tab:
         show()

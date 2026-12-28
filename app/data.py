@@ -69,6 +69,20 @@ class ProposalStatus(StrEnum):
     FAILED = "FAILED"          # e.g. someone else took the slot first
 
 
+class Priority(StrEnum):
+    URGENT = "URGENT"    # high risk, not assessed, or escalated: shown to every doctor
+    SOON = "SOON"        # a doctor's judgment is needed
+    ROUTINE = "ROUTINE"
+
+
+class ReviewAction(StrEnum):
+    APPROVE = "APPROVE"    # sent as drafted
+    EDIT = "EDIT"          # sent with the doctor's own words
+    REJECT = "REJECT"      # draft thrown away, the message still needs an answer
+    ESCALATE = "ESCALATE"
+    ASSIGN = "ASSIGN"
+
+
 class Sender(StrEnum):
     PATIENT = "PATIENT"
     CLINIC = "CLINIC"
@@ -200,6 +214,17 @@ class FollowUp(BaseModel):
     at: datetime = Field(default_factory=utcnow)
 
 
+class ReviewEvent(BaseModel):
+    """Audit trail of the review: who did what, and why. Never shown to patients."""
+    action: ReviewAction
+    by_name: str  # a doctor, or "The system"
+    by: Optional[str] = None  # doctor_id
+    to_name: Optional[str] = None  # ASSIGN
+    note: str = ""
+    draft: Optional[str] = None  # REJECT: the draft that was thrown away
+    at: datetime = Field(default_factory=utcnow)
+
+
 class ValidationResult(BaseModel):
     grounded: bool
     unsupported_claims: list[str] = Field(default_factory=list)
@@ -227,6 +252,8 @@ class Message(BaseModel):
     # Whose queue it is in. None means every doctor sees it.
     assigned_doctor_id: Optional[str] = None
     assigned_doctor_name: Optional[str] = None
+    escalated: bool = False
+    review_history: list[ReviewEvent] = Field(default_factory=list)
 
     appointment_request: Optional[AppointmentRequest] = None
     proposal: Optional[AppointmentProposal] = None
@@ -246,6 +273,37 @@ class Message(BaseModel):
     updated_at: datetime = Field(default_factory=utcnow)
 
 
+class QueueItem(Message):
+    """A waiting message with its place in the queue, worked out when it is read."""
+    priority: Priority
+    due_at: datetime
+    overdue: bool
+
+
+# --- Review rules ------------------------------------------------------------
+
+# Every other intent always goes to a doctor. The clinic can't switch that off.
+OPTIONAL_REVIEW = (Intent.SCHEDULING, Intent.CANCELLATION, Intent.CLINIC_INFORMATION, Intent.GENERAL_QUERY)
+
+
+class ReviewRules(BaseModel):
+    """What the clinic can decide about the review. It can only make it stricter."""
+    review_intents: list[Intent] = Field(default_factory=list)  # also need a doctor
+    # Time to answer. Urgent counts day and night, the others only clinic hours.
+    urgent_minutes: int = Field(default=15, ge=1, le=24 * 60)
+    soon_minutes: int = Field(default=4 * 60, ge=30, le=7 * 24 * 60)
+    routine_minutes: int = Field(default=8 * 60, ge=30, le=7 * 24 * 60)
+    share_overdue: bool = True  # show overdue messages to every doctor
+
+    @model_validator(mode="after")
+    def _sensible(self) -> "ReviewRules":
+        if not self.urgent_minutes <= self.soon_minutes <= self.routine_minutes:
+            raise ValueError("urgent messages need the shortest time and routine ones the longest")
+        if not set(self.review_intents) <= set(OPTIONAL_REVIEW):
+            raise ValueError("the other kinds of message always go to a doctor")
+        return self
+
+
 # --- API input / output ------------------------------------------------------
 
 NonBlankText = Annotated[
@@ -261,6 +319,26 @@ class MessageIn(BaseModel):
 class DoctorRespondIn(BaseModel):
     doctor_id: str
     final_response: NonBlankText
+
+
+ReasonText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+
+
+class RejectIn(BaseModel):
+    doctor_id: str
+    reason: ReasonText
+
+
+class EscalateIn(BaseModel):
+    doctor_id: str
+    reason: ReasonText
+    warn_patient: bool = True  # show the fixed emergency notice
+
+
+class AssignIn(BaseModel):
+    doctor_id: str
+    to_doctor_id: str
+    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] = ""
 
 
 class ProposalReplyIn(BaseModel):
@@ -324,6 +402,7 @@ class MessagePatientView(BaseModel):
     choices: list[str] = Field(default_factory=list)  # suggested answers to the clinic's question
     follow_ups: list[FollowUp] = Field(default_factory=list)
     created_at: datetime
+    answered_at: Optional[datetime] = None
     updated_at: datetime
 
     @classmethod
@@ -331,6 +410,7 @@ class MessagePatientView(BaseModel):
         view = cls.model_validate(message.model_dump(exclude={"proposal"}))
         # An offer or question the doctor hasn't approved yet is still a draft.
         if message.status in (MessageStatus.AUTO_SENT, MessageStatus.HITL_RESOLVED):
+            view.answered_at = message.status_history[-1].at
             if p := message.proposal:
                 view.proposal = ProposalPatientView(
                     action=p.action, options=p.options, status=p.status,

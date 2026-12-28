@@ -72,6 +72,7 @@ with st.form("send_message_form", clear_on_submit=True):
 
 st.divider()
 st.subheader("Conversation history")
+st.caption("Newest first")
 
 
 def answer_offer(message_id: str, accept: bool, option: int = 0) -> None:
@@ -114,7 +115,27 @@ def show_offer(message_id: str, offer: dict) -> None:
     st.button("No, thanks", key=f"no_{message_id}", on_click=answer_offer, args=(message_id, False))
 
 
-# Only this section refreshes, so typing a new message is never interrupted.
+def entries(m: dict) -> list[tuple]:
+    """Everything said in this exchange as (time, kind, message, text). The number keeps equal times in order."""
+    asked = local(m["created_at"])
+    found = [((asked, 0), "message", m, m["text"]),
+             ((local(m["answered_at"]) if m.get("answered_at") else asked, 1), "reply", m, "")]
+    return found + [((local(f["at"]), i), f["sender"], m, f["text"]) for i, f in enumerate(m["follow_ups"], 2)]
+
+
+def show_reply(m: dict, latest: bool) -> None:
+    st.caption(status_label(m))
+    if m.get("patient_notice") and m.get("final_response"):
+        st.error(m["patient_notice"], icon="🚨")
+    st.write(m.get("final_response") or "_Waiting for a response..._")
+    if m.get("proposal"):
+        show_offer(m["message_id"], m["proposal"])
+    if latest:  # an older question has been answered or dropped
+        for i, choice in enumerate(m["choices"]):
+            st.button(choice, key=f"choice_{m['message_id']}_{i}", on_click=send_choice, args=(choice,))
+
+
+# Newest first, like the message box above it. Only this section refreshes, so typing a new message is never interrupted.
 @st.fragment(run_every="5s")
 def history() -> None:
     if error := st.session_state.pop("offer_error", None):
@@ -124,26 +145,21 @@ def history() -> None:
     except requests.RequestException as e:
         st.error(f"Could not load messages: {e}")
         return
-    for position, m in enumerate(messages):  # newest first
-        with st.chat_message("user"):
-            st.text(m["text"])
-            st.caption(f"{local(m['created_at']):%d %b, %H:%M}")
-        with st.chat_message("assistant"):
-            st.caption(status_label(m))
-            if m.get("patient_notice"):
-                st.error(m["patient_notice"], icon="🚨")
-            st.write(m.get("final_response") or "_Waiting for a response..._")
-            if m.get("proposal"):
-                show_offer(m["message_id"], m["proposal"])
-            if position == 0:  # an older question has been answered or dropped
-                for i, choice in enumerate(m["choices"]):
-                    st.button(choice, key=f"choice_{m['message_id']}_{i}",
-                              on_click=send_choice, args=(choice,))
-        for f in m["follow_ups"]:
-            with st.chat_message("user" if f["sender"] == "PATIENT" else "assistant"):
-                st.text(f["text"])
-                st.caption(f"{local(f['at']):%d %b, %H:%M}")
-        st.divider()
+    for m in messages:
+        if m.get("patient_notice") and not m.get("final_response"):
+            st.error(m["patient_notice"], icon="🚨")  # on top until a doctor has answered
+    chat = sorted((e for m in messages for e in entries(m)), key=lambda e: e[0], reverse=True)
+    for position, (at, kind, m, text) in enumerate(chat):
+        with st.chat_message("user" if kind in ("message", "PATIENT") else "assistant"):
+            if kind != "reply":
+                st.text(text)
+            else:
+                show_reply(m, latest=m is messages[0])
+                before = chat[position + 1][2] if position + 1 < len(chat) else m
+                if before is not m:  # a doctor answered after the chat had moved on
+                    st.caption("In reply to:")
+                    st.text(m["text"] if len(m["text"]) <= 100 else m["text"][:100] + "...")
+            st.caption(f"{at[0]:%d %b, %H:%M}")
 
 
 if patient_id:

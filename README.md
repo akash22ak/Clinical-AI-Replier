@@ -1,4 +1,4 @@
-# Clinic AI Replier: Milestone 3
+# Clinic AI Replier: Milestone 4
 
 One clinic with several departments and doctors, and many patients. A local AI
 model drafts replies to patient messages. Routine questions are answered
@@ -37,11 +37,11 @@ database** (patients, appointments, messages, doctors and departments) and start
 
 ## Updating
 
-The same steps work from Milestone 1 or Milestone 2. Close the backend and
+The same steps work from any earlier milestone. Close the backend and
 both screens, and keep MongoDB and Ollama running. Then, in the project folder:
 
 ```bat
-tar -xf "path\to\milestone3-changes.zip"
+tar -xf "path\to\milestone4-changes.zip"
 .venv\Scripts\activate
 python -m app.seed
 python -m app.rag.retriever
@@ -50,8 +50,8 @@ run.bat
 
 `tar` overwrites the old files. `.env` and your data are kept, and old messages and
 appointments are upgraded automatically (they stay with Dr. Anil Sharma, `D001`).
-The index must be rebuilt (`app.rag.retriever`) because the clinic information changed. Until
-then, questions go to a doctor and the health check says why.
+Coming from Milestone 2 or earlier, the index must be rebuilt (`app.rag.retriever`) because the clinic
+information changed. Until then, questions go to a doctor and the health check says why.
 
 All doctors now work the clinic's hours, which change with the season (see below). Hours saved
 per doctor in Milestone 2 are ignored. Bookings that no longer fit, such as 1 PM in winter,
@@ -81,7 +81,7 @@ that stops it.
 
 Open the health check first. It says exactly what is missing
 (MongoDB, doctors, Ollama, a model or the search index), and must show
-`"version": "milestone 3.2"`.
+`"version": "milestone 4"`.
 
 The first message is slow because Ollama loads the models. Without a GPU,
 expect each reply to take minutes.
@@ -124,7 +124,9 @@ screen, choose the doctor named in the patient's chat, press **Refresh**, then
 ## The screens
 
 **Patient screen**
-- Send messages and read the conversation, which updates by itself every 5 seconds.
+- Send messages and read the conversation, which updates by itself every 5 seconds. The newest
+  entry is on top: your button choices and the results too. An answer that arrives late comes on
+  top with the question it belongs to.
 - A request that names no doctor or department is asked for one before any time is offered.
 - Appointment offers have one button per time, plus **No, thanks**. The chat then shows the
   chosen option word for word.
@@ -133,25 +135,56 @@ screen, choose the doctor named in the patient's chat, press **Refresh**, then
 
 **Doctor screen** (choose a doctor at the top)
 - **Messages**, in two sections:
-  - *In queue* (left): messages waiting for an answer, one at a time, most urgent first.
-    Approve the AI draft or edit it. Editing removes an appointment offer.
+  - *In queue* (left): messages waiting for an answer, one at a time (see
+    [Reviewing a message](#reviewing-a-message)).
   - *Answered* (right): the last 50 messages this doctor answered, newest first. Open one
-    to see the patient's message, the answer sent, and the patient's reply to an offer.
-  - Press **Refresh** to see new messages.
+    to see the patient's message, the answer sent, what happened during the review, and the
+    patient's reply to an offer.
+  - A 🔔 line tells you when something new arrives. Press **Refresh** to see it.
 - **Appointments**: the doctor's upcoming bookings, with a warning for those that fall on leave.
 - **Leave**: the leave applied for.
 - **Doctors**: everyone who works here. Edit, deactivate or activate them.
 - **Departments**: what each one treats, and who works there.
+- **Review rules**: what else must go to a doctor, and how fast messages must be answered.
 
-On the last three, press **➕** at the top right to add something in a pop-up.
+On Leave, Doctors and Departments, press **➕** at the top right to add something in a pop-up.
+
+## Reviewing a message
+
+| Button | What it does |
+|---|---|
+| **Approve & send** | Sends the draft. Change the text first to send your own words; that removes an appointment offer. |
+| **Reject** | Throws the draft away and records why. The message stays in the queue until you write an answer. |
+| **Escalate** | Makes the message urgent: first in every doctor's queue. You can show the patient the emergency notice at the same time. |
+| **Hand over** | Gives the message to a colleague, with a note. Doctors on leave today can't be chosen. |
+| **Take over** | Makes a message that is shown to everyone yours. |
+
+Every step is kept with the doctor, time and reason. Patients never see any of it.
+
+**Order of the queue**
+
+| Priority | Which messages | Time to answer |
+|---|---|---|
+| 🔴 Urgent | High risk, not assessed by the AI, or escalated | 15 minutes, day and night |
+| 🟠 Soon | Refills, medicines, symptoms, medical advice, medium risk | 4 clinic hours |
+| 🟢 Routine | Everything else | 8 clinic hours |
+
+Urgent messages come first, then the one with the earliest deadline, so a routine message can't wait
+forever. Clinic hours leave out nights and lunch. A message past its deadline is marked overdue and
+shown to every doctor. The times can be changed under **Review rules**.
+
+Under **Review rules** you can also send bookings, cancellations, clinic questions or greetings to a
+doctor. Choose all four to pause automatic replies. The rules can only make the review stricter:
+medical messages always go to a doctor.
 
 ## What is stored, and where
 
 | Where | What |
 |---|---|
-| MongoDB `messages` | Patient messages, AI drafts, final answers, who answered, and offers with the option the patient chose (or "No, thanks") and the result, all with times |
+| MongoDB `messages` | Patient messages, AI drafts, final answers, who answered, every review step, and offers with the option the patient chose (or "No, thanks") and the result, all with times |
 | MongoDB `appointments` | Bookings, each with a history of being booked, moved or cancelled |
 | MongoDB `doctors`, `departments`, `patients` | Leave, departments, saved preferences |
+| MongoDB `settings` | The review rules |
 | `chroma_store` folder | Search index of the clinic information |
 | `checkpoints.sqlite` | Progress of the AI steps, with personal details masked |
 
@@ -185,6 +218,8 @@ Run it after changing a prompt, a model or a limit. Add your own examples to
 To see whether reranking is worth its extra model call, set `RERANK_ENABLED=false` in `.env`
 and compare the reports. Turning it off also makes replies faster on a slow computer.
 
+The evaluation uses the standard review rules, not the ones you set on the doctor screen.
+
 ## Tests
 
 ```bat
@@ -212,7 +247,10 @@ fetch_context + deidentify -> classify and rewrite
 - **Search:** by meaning and by exact words, with both the original and rewritten question.
   The model then keeps only the passages that help (reranking).
 - **Hallucination checks:** code first compares every time, number, contact detail and doctor
-  name in a draft with the clinic information. Then the model checks the other claims.
+  name in a draft with the clinic information, and catches services it never mentions, such as
+  parking or insurance. Then the model checks the other claims.
+- **Dates:** the model reads which day the patient means, and code works out the week. "Friday" is the
+  coming Friday, "next Friday" the one in the next calendar week.
 - **Emergency wording** is matched by fixed rules, so it works even if Ollama is down.
 - **Booking:** the patient must name a doctor or department. If they don't, fixed code asks,
   whatever the model guesses. A short answer such as "Dermatology" or "Dr. Rao please" is read
@@ -221,15 +259,16 @@ fetch_context + deidentify -> classify and rewrite
   else their saved preference, else their usual doctor, else General Medicine. If several fit, the
   preferred or usual doctor comes first, then the one with the fewest waiting messages.
   Doctors on leave today are skipped if someone else can answer.
-- **Who sees it:** the assigned doctor. Urgent and unassigned messages are shown to everyone.
+- **Who sees it:** the assigned doctor. Urgent, unassigned and overdue messages are shown to everyone.
 - **Appointment replies** are fixed text, and nothing changes until the patient confirms.
 - **Any failure** sends the message to a doctor.
 
 ## Known limits
 
 - No login: anyone who types a patient ID can read those messages, and anyone can use
-  the doctor screen, including adding doctors.
-- The doctor screen shows new messages only after **Refresh**.
+  the doctor screen, including adding doctors and changing the review rules.
+- The doctor screen announces new messages, but shows them only after **Refresh**, so your typing
+  is never lost. There are no emails or phone alerts.
 - Typing "yes" doesn't book anything: the patient must press the button on the offer.
 - The model's own confidence numbers are rough. Check them with `app.evaluate`.
 - New leave never cancels bookings. Conflicts are flagged on the doctor screen,
@@ -245,7 +284,7 @@ fetch_context + deidentify -> classify and rewrite
 |---|---|
 | `app/config.py`, `app/data.py` | Settings; all schemas |
 | `app/functions.py`, `app/seed.py` | MongoDB messages and patients; demo data |
-| `app/clinic.py` | Departments, doctors, clinic hours by season, leave, doctor choice, appointments |
+| `app/clinic.py` | Departments, doctors, clinic hours by season, leave, doctor choice, review queue and actions, appointments |
 | `app/deid.py` | Masks personal details |
 | `app/llm.py` | Ollama calls, classification, review policy, pipeline |
 | `app/rag/` | Clinic information search, reranking and reply drafting |
