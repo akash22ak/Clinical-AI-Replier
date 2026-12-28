@@ -146,3 +146,16 @@ else is green and the user confirms.
 - **Patient page in two halves, chat like a messaging app.** DONE. Replaces "strictly newest first".
 - **Attach pictures, PDF and Word files.** DONE. Listed under "My documents", shown to the doctor.
 - **Escalate to the same department only.** DONE. Everyone only if no colleague is there or the time is over.
+
+## Milestone 5: production architecture (29 Dec 2026)
+
+| Item (TDD) | Status |
+|---|---|
+| Auth: logins, registration, lockout, sessions | DONE |
+| RBAC: patient, doctor, admin | DONE. A test checks every route |
+| Redis | NOT USED. No official Windows version; MongoDB holds the queue, sessions and limits |
+| Queues: survive a restart, several workers | DONE. `app/worker.py` |
+| Observability: activity log, system page, request log, time per step | DONE |
+| Multiple clinics | DONE. One database per clinic |
+| External EHR | DONE. FHIR R4, read only, with a demo server |
+| Deployment | DONE in `docker-compose.yml`; not run yet, as Docker isn't on the development computer |

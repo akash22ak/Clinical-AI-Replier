@@ -2,9 +2,12 @@
 Demo data. Safe to run repeatedly: adds what is missing, never overwrites
 doctors, leave or preferences you changed.
     python -m app.seed
-    python -m app.seed --reset    # DELETE everything in the database first
+    python -m app.seed --new-password             # new password for the demo logins
+    python -m app.seed --clinic north --name "North Clinic"    # one more clinic
+    python -m app.seed --reset    # DELETE everything of the clinic first
 """
 import argparse
+import secrets
 
 from app.clinic import (
     find_options,
@@ -13,8 +16,22 @@ from app.clinic import (
     insert_appointment,
     migrate_from_milestone_1,
 )
-from app.data import Appointment, Department, Doctor, Patient
-from app.functions import _col, add_patient_if_missing, ensure_indexes, new_appointment_id
+from app.auth import ensure_demo_accounts
+from app.config import get_settings
+from app.data import Account, Appointment, Clinic, Department, Doctor, Patient, Role
+from app.functions import (
+    MAIN_CLINIC,
+    _col,
+    _shared,
+    add_patient_if_missing,
+    current_clinic,
+    ensure_indexes,
+    ensure_shared_indexes,
+    list_clinics,
+    new_appointment_id,
+    save_clinic,
+    use_clinic,
+)
 
 DEPARTMENTS = [
     Department(
@@ -61,10 +78,30 @@ PATIENTS = [
 ]
 
 
-def seed(reset: bool = False) -> None:
+def demo_accounts() -> list[Account]:
+    """One login per demo person, plus an admin. Usernames are shared by all clinics."""
+    clinic_id = current_clinic()
+    prefix = "" if clinic_id == MAIN_CLINIC else f"{clinic_id}-"
+    people = [("admin", "Clinic Admin", Role.ADMIN, None)]
+    people += [(d.doctor_id, d.name, Role.DOCTOR, d.doctor_id) for d in DOCTORS]
+    people += [(p.patient_id, p.name, Role.PATIENT, p.patient_id) for p in PATIENTS]
+    return [Account(username=f"{prefix}{u}".lower(), name=n, role=r, clinic_id=clinic_id, person_id=i, demo=True)
+            for u, n, r, i in people]
+
+
+def delete_clinic_data() -> None:
+    names = [d["username"] for d in _shared("users").find({"clinic_id": current_clinic()})]
+    for name in ("users", "sessions", "login_attempts"):
+        _shared(name).delete_many({"username": {"$in": names}})
+    for name in ("patients", "appointments", "messages", "departments", "doctors", "settings", "files", "activity"):
+        _col(name).drop()
+
+
+def seed(reset: bool = False, new_password: bool = False) -> None:
+    """The current clinic."""
     if reset:
-        for name in ("patients", "appointments", "messages", "departments", "doctors", "settings", "files"):
-            _col(name).drop()
+        delete_clinic_data()
+    ensure_shared_indexes()
     ensure_indexes()
     for d in DEPARTMENTS:
         _col("departments").update_one(
@@ -86,9 +123,25 @@ def seed(reset: bool = False) -> None:
     print(f"Seeded {len(DEPARTMENTS)} departments, {len(DOCTORS)} doctors and "
           f"{len(PATIENTS)} patients." + (f" Upgraded {migrated} old messages." if migrated else ""))
 
+    password = get_settings().demo_password or secrets.token_urlsafe(9)
+    if done := ensure_demo_accounts(demo_accounts(), password, new_password):
+        print(f"\nDemo logins: {', '.join(done)}\nPassword for all of them: {password}\n"
+              "Write it down: it is not stored anywhere.")
+    else:
+        print("The demo logins exist already. Forgot the password? Run: python -m app.seed --new-password")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--reset", action="store_true",
-                        help="delete all clinic data, including doctors, leave and messages, first")
-    seed(reset=parser.parse_args().reset)
+                        help="first delete all data of the clinic, including doctors, logins and messages")
+    parser.add_argument("--new-password", action="store_true", help="set a new password for the demo logins")
+    parser.add_argument("--clinic", default=MAIN_CLINIC, help="short ID of the clinic: small letters and digits")
+    parser.add_argument("--name", default="", help="name of the clinic, for a new one")
+    args = parser.parse_args()
+    known = {c.clinic_id: c.name for c in list_clinics()}
+    if args.clinic not in known and not args.name:
+        parser.error("a new clinic needs a --name")
+    save_clinic(Clinic(clinic_id=args.clinic, name=args.name or known[args.clinic]))
+    with use_clinic(args.clinic):
+        seed(reset=args.reset, new_password=args.new_password)

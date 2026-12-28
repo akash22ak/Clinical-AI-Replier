@@ -606,6 +606,14 @@ def doctor_queue(doctor_id: str) -> list[QueueItem]:
 
 # --- What a doctor can do with a waiting message -----------------------------
 
+def doctor_queue_counts() -> tuple[int, int]:
+    """(waiting for a doctor, overdue) in the whole clinic."""
+    rules, doctors = get_review_rules(), list_doctors(include_inactive=True)
+    items = [queue_item(Message(**d), rules, doctors)
+             for d in _col("messages").find({"status": MessageStatus.HITL_PENDING.value}, NO_ID)]
+    return len(items), sum(i.overdue for i in items)
+
+
 def _for_review(message_id: str, doctor_id: str) -> tuple[Message, Doctor]:
     doctor, message = active_doctor(doctor_id), get_message(message_id)
     if message is None:
@@ -616,6 +624,19 @@ def _for_review(message_id: str, doctor_id: str) -> tuple[Message, Doctor]:
     if not visible_to(queue_item(message, get_review_rules(), doctors), doctor_id, doctors):
         raise ForbiddenError(f"This message is assigned to {message.assigned_doctor_name}.")
     return message, doctor
+
+
+def may_see_message(doctor_id: str, message_id: str) -> Optional[Message]:
+    """Its files and health record too: while it is in their queue, or if they worked on it."""
+    message = get_message(message_id)
+    if message is None:
+        return None
+    if doctor_id in {message.assigned_doctor_id, message.resolved_by, *(e.by for e in message.review_history)}:
+        return message
+    doctors = list_doctors(include_inactive=True)
+    shared = (message.status == MessageStatus.HITL_PENDING
+              and visible_to(queue_item(message, get_review_rules(), doctors), doctor_id, doctors))
+    return message if shared else None
 
 
 def _record(
@@ -1081,7 +1102,7 @@ def answer_proposal(
     return get_message(message_id)
 
 
-# --- Failures and restarts ---------------------------------------------------
+# --- Failures and crashes ----------------------------------------------------
 
 def fail_to_hitl(message_id: str, reason: str) -> bool:
     """Hand an unfinished message to a doctor. Never touches a finished one."""
@@ -1097,19 +1118,19 @@ def fail_to_hitl(message_id: str, reason: str) -> bool:
     )
 
 
-def recover_after_restart() -> int:
+def finish_interrupted_offers(older_than: timedelta = timedelta(minutes=1)) -> int:
     """
-    Work in progress dies with the process. At startup, unfinished messages go
-    to a doctor, and half-finished confirmations get their true result.
+    A confirmation takes well under a second. One that is still being made after
+    a minute was cut off by a crash, so it gets its true result here.
     """
-    for doc in list(_col("messages").find({"proposal.status": ProposalStatus.PROCESSING.value}, NO_ID)):
+    stuck = {"proposal.status": ProposalStatus.PROCESSING.value, "updated_at": {"$lt": utcnow() - older_than}}
+    docs = list(_col("messages").find(stuck, NO_ID))
+    for doc in docs:
         # The appointment's own history says whether the change was made.
         made = _col("appointments").find_one({"history.message_id": doc["message_id"]}, NO_ID)
         _finish_answer(doc["message_id"], bool(made), "Your change was completed." if made else
                        "Your change could not be completed. Please send a new request.")
-    reason = "The server restarted before automated processing finished."
-    pending = list(_col("messages").find({"status": MessageStatus.PENDING.value}, NO_ID))
-    return sum(fail_to_hitl(d["message_id"], reason) for d in pending)
+    return len(docs)
 
 
 # --- Upgrade from Milestone 1 ------------------------------------------------

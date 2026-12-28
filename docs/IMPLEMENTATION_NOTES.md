@@ -209,6 +209,9 @@ Async helpers needed by api.py: `aget_patient`, `ainsert_message`,
 `aupdate_message`. Async cursors: `await cursor.to_list(length=...)`.
 
 ## 8. api.py ⚠️ (sketch)
+> Milestone 5: messages wait in MongoDB for `app/worker.py` (no BackgroundTasks), and every route gets the
+> patient, doctor and clinic from the login. See CLAUDE.md.
+
 ```python
 @asynccontextmanager
 async def lifespan(app: FastAPI):

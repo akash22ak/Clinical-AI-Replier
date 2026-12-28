@@ -1,5 +1,7 @@
 """The search passages, the evaluation dataset and its scoring. No model calls."""
 import re
+import threading
+import time
 from datetime import date
 
 import pytest
@@ -29,7 +31,7 @@ def test_search_merges_both_wordings(monkeypatch):
     class Fake:
         def invoke(self, q): return [docs[t] for t in hits[q]]
 
-    monkeypatch.setattr(retriever, "_get_retriever", lambda: Fake())
+    monkeypatch.setattr(retriever, "_retriever", lambda name: Fake())
     assert [d.page_content for d in retriever.search(["q1", "", "q1"])] == ["a", "b", "c"]
     # c and b were found by both wordings, a by only one
     assert [d.page_content for d in retriever.search(["q1", "q2"])] == ["c", "b", "a"]
@@ -129,3 +131,19 @@ def test_cutoffs_show_the_safest_useful_limit():
 def test_label_typos_are_rejected():
     with pytest.raises(ValueError):
         case(rout="auto")
+
+
+def test_the_index_is_never_opened_by_two_threads_at_once(monkeypatch):
+    """Regression: Chroma then told one of them that the index doesn't exist."""
+    inside, overlaps = [], []
+
+    def slow_open(path):
+        overlaps.append(len(inside))
+        inside.append(1)
+        time.sleep(0.02)
+        inside.pop()
+
+    monkeypatch.setattr(retriever.chromadb, "PersistentClient", slow_open)
+    threads = [threading.Thread(target=retriever._client) for _ in range(5)]
+    [t.start() for t in threads], [t.join() for t in threads]
+    assert overlaps == [0] * 5

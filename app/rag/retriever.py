@@ -2,6 +2,9 @@
 Hybrid retrieval over static clinic information (never patient records):
 Chroma embeddings for meaning + BM25 for exact words, merged with RRF.
 
+A clinic can have its own documents in documents/<clinic_id>/. The others share
+the files directly in documents/.
+
 Rebuild after editing documents/ or changing the embedding model, then restart
 the backend:
     python -m app.rag.retriever
@@ -10,6 +13,7 @@ import hashlib
 import re
 from functools import lru_cache
 from pathlib import Path
+from threading import RLock
 
 import chromadb
 from langchain.retrievers import EnsembleRetriever
@@ -20,9 +24,9 @@ from langchain_ollama import OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from app.config import get_settings
+from app.functions import MAIN_CLINIC, current_clinic, list_clinics, use_clinic
 
 DOCUMENTS_DIR = Path(__file__).parent / "documents"
-COLLECTION_NAME = "clinic_info"
 CANDIDATES = 8  # more than the reply needs: reranking picks from these
 
 
@@ -45,8 +49,20 @@ def _embeddings() -> QwenEmbeddings:
     )
 
 
+_opening = RLock()
+
+
 def _client():
-    return chromadb.PersistentClient(path=get_settings().chroma_persist_dir)
+    with _opening:  # opened by two threads at once, Chroma tells one of them that nothing is there
+        return chromadb.PersistentClient(path=get_settings().chroma_persist_dir)
+
+
+def _source() -> tuple[str, Path]:
+    """The current clinic's Chroma collection and folder."""
+    own = DOCUMENTS_DIR / current_clinic()
+    if current_clinic() != MAIN_CLINIC and own.is_dir():
+        return f"clinic_info_{current_clinic()}", own
+    return "clinic_info", DOCUMENTS_DIR
 
 
 def load_chunks() -> list[Document]:
@@ -56,7 +72,7 @@ def load_chunks() -> list[Document]:
     (it helps the search) and is what replies cite as their source.
     """
     chunks = []
-    for path in sorted(DOCUMENTS_DIR.glob("*.md")):
+    for path in sorted(_source()[1].glob("*.md")):
         for section in re.split(r"^# ", path.read_text(encoding="utf-8"), flags=re.MULTILINE)[1:]:
             heading, _, body = section.partition("\n")
             for title, text in _passages(heading.strip(), body.strip()):
@@ -78,15 +94,15 @@ def _fingerprint(chunks: list[Document]) -> str:
 
 
 def build_index() -> int:
-    """Replace the whole index. Safe to rerun: chunks never accumulate."""
-    chunks = load_chunks()
+    """Replace the current clinic's index. Safe to rerun: chunks never accumulate."""
+    chunks, name = load_chunks(), _source()[0]
     # Embed first: if Ollama is down, the existing index stays intact.
     vectors = _embeddings().embed_documents([c.page_content for c in chunks])
     client = _client()
-    if COLLECTION_NAME in [getattr(c, "name", c) for c in client.list_collections()]:
-        client.delete_collection(COLLECTION_NAME)
+    if name in [getattr(c, "name", c) for c in client.list_collections()]:
+        client.delete_collection(name)
     collection = client.create_collection(
-        COLLECTION_NAME,
+        name,
         metadata={"hnsw:space": "cosine",
                   "embedding_model": get_settings().ollama_embedding_model,
                   "documents": _fingerprint(chunks)},
@@ -105,7 +121,7 @@ def index_problem() -> str | None:
     just return nothing, and vectors from another model return nonsense."""
     fix = "Run: python -m app.rag.retriever"
     try:
-        collection = _client().get_collection(COLLECTION_NAME)
+        collection = _client().get_collection(_source()[0])
     except Exception:
         return f"The clinic information index has not been built. {fix}"
     if collection.count() == 0:
@@ -122,12 +138,13 @@ def _words(text: str) -> list[str]:
 
 
 @lru_cache
-def _get_retriever() -> EnsembleRetriever:
+def _retriever(name: str) -> EnsembleRetriever:
+    """`name` is the current clinic's collection: one cached search per collection."""
     problem = index_problem()
     if problem:
         raise RuntimeError(problem)
     dense = Chroma(
-        client=_client(), collection_name=COLLECTION_NAME, embedding_function=_embeddings()
+        client=_client(), collection_name=name, embedding_function=_embeddings()
     ).as_retriever(search_kwargs={"k": CANDIDATES})
     sparse = BM25Retriever.from_documents(load_chunks(), preprocess_func=_words, k=CANDIDATES)
     return EnsembleRetriever(retrievers=[sparse, dense], weights=[0.5, 0.5])
@@ -141,11 +158,18 @@ def search(queries: list[str]) -> list[Document]:
     scores: dict[str, float] = {}
     found: dict[str, Document] = {}
     for query in dict.fromkeys(q.strip() for q in queries if q.strip()):
-        for rank, doc in enumerate(_get_retriever().invoke(query)):
+        with _opening:
+            retriever = _retriever(_source()[0])
+        for rank, doc in enumerate(retriever.invoke(query)):
             found[doc.page_content] = doc
             scores[doc.page_content] = scores.get(doc.page_content, 0) + 1 / (60 + rank)
     return [found[key] for key in sorted(scores, key=scores.get, reverse=True)][:CANDIDATES]
 
 
 if __name__ == "__main__":
-    print(f"Indexed {build_index()} chunks with {get_settings().ollama_embedding_model}.")
+    done = set()
+    for clinic in list_clinics():
+        with use_clinic(clinic.clinic_id):
+            if _source()[0] not in done:
+                done.add(_source()[0])
+                print(f"Indexed {build_index()} chunks with {get_settings().ollama_embedding_model} ({_source()[0]}).")

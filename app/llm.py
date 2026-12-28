@@ -14,11 +14,13 @@ app.rag inside node functions.
 import difflib
 import logging
 import re
+import operator
 import sqlite3
+import time
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from threading import Lock
-from typing import Collection, Literal, Optional, Sequence, TypedDict, TypeVar
+from typing import Annotated, Callable, Collection, Literal, Optional, Sequence, TypedDict, TypeVar
 
 from langchain_ollama import ChatOllama
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -581,6 +583,7 @@ class GraphState(TypedDict, total=False):
     hitl_reason: Optional[str]
     status: str
     persisted: bool
+    timings: Annotated[dict[str, float], operator.or_]  # merged, as two nodes run in parallel
 
 
 def node_fetch_context(state: GraphState) -> dict:
@@ -837,6 +840,7 @@ def node_persist(state: GraphState) -> dict:
         "appointment_request": _open_for_changes(state.get("appointment_request")),
         "final_response": state["draft_response"] if auto else None,
         "resolved_by": "AUTO" if auto else None,
+        "timings": state.get("timings", {}),
     }
     if not auto:
         updates |= assignment_fields(assign_doctor(
@@ -860,17 +864,24 @@ def _open_for_changes(request: Optional[dict]) -> Optional[dict]:
     return request if request and request["action"] in ("BOOK", "RESCHEDULE") else None
 
 
+def _timed(name: str, node: Callable[[GraphState], dict]) -> Callable[[GraphState], dict]:
+    def run(state: GraphState) -> dict:
+        began = time.monotonic()
+        return {**node(state), "timings": {name: round(time.monotonic() - began, 2)}}
+    return run
+
+
 def build_graph(checkpointer=None):
     graph = StateGraph(GraphState)
-    graph.add_node("fetch_context", node_fetch_context)
-    graph.add_node("deidentify", node_deidentify)
-    graph.add_node("classify_intent_risk", node_classify)
-    graph.add_node("rag_retrieve", node_rag_retrieve)
-    graph.add_node("appointment_lookup", node_appointment_lookup)
-    graph.add_node("validate", node_validate)
-    graph.add_node("auto_finalize", node_auto_finalize)
-    graph.add_node("hitl_queue", node_hitl_queue)
-    graph.add_node("persist", node_persist)
+    graph.add_node("fetch_context", _timed("fetch_context", node_fetch_context))
+    graph.add_node("deidentify", _timed("deidentify", node_deidentify))
+    graph.add_node("classify_intent_risk", _timed("classify_intent_risk", node_classify))
+    graph.add_node("rag_retrieve", _timed("rag_retrieve", node_rag_retrieve))
+    graph.add_node("appointment_lookup", _timed("appointment_lookup", node_appointment_lookup))
+    graph.add_node("validate", _timed("validate", node_validate))
+    graph.add_node("auto_finalize", _timed("auto_finalize", node_auto_finalize))
+    graph.add_node("hitl_queue", _timed("hitl_queue", node_hitl_queue))
+    graph.add_node("persist", _timed("persist", node_persist))
 
     # Two entry points run in parallel; both feed classification.
     graph.set_entry_point("fetch_context")
@@ -922,8 +933,8 @@ def _queue_files_only(message: Message) -> None:
     }, new_status=MessageStatus.HITL_PENDING, expected_status=MessageStatus.PENDING)
 
 
-def run_workflow(message_id: str, patient_id: str) -> dict:
-    """Runs in a worker thread. A message can never be left PENDING by a crash."""
+def run_workflow(message_id: str, patient_id: str, attempt: int = 1) -> dict:
+    """Runs in a worker thread (app/worker.py), inside the message's clinic."""
     try:
         message = get_message(message_id)
         if message.attachments and not message.text:
@@ -931,7 +942,8 @@ def run_workflow(message_id: str, patient_id: str) -> dict:
             return {}
         return get_graph().invoke(
             {"message_id": message_id, "patient_id": patient_id},
-            config={"configurable": {"thread_id": message_id}},
+            # A new attempt starts afresh, not from what a crash left behind.
+            config={"configurable": {"thread_id": message_id if attempt == 1 else f"{message_id}-{attempt}"}},
         )
     except Exception as exc:
         fail_to_hitl(message_id, f"Automated processing failed ({type(exc).__name__}: {exc}).")

@@ -2,7 +2,7 @@
 import mongomock
 import pytest
 
-from app import functions, seed
+from app import auth, functions, seed
 from app.config import get_settings
 
 
@@ -63,8 +63,12 @@ def settings(monkeypatch):
         "clinic_timezone": "Asia/Kolkata", "mongodb_db_name": "test",
         "risk_hitl_min_confidence": 0.7,
         "intent_hitl_min_confidence": 0.6, "rerank_enabled": True, "emergency_number": "112",
+        "demo_password": "demo-password", "allow_registration": True, "session_hours": 12,
+        "ehr_base_url": "", "ehr_token": "",
     }.items():
         monkeypatch.setattr(s, name, value)
+    monkeypatch.setattr(auth, "COST", 2)  # real password hashing is slow on purpose
+    auth._nobody.cache_clear()
     return s
 
 

@@ -1,26 +1,24 @@
 """
-Doctor and clinic staff dashboard:
+Staff page:
     streamlit run streamlit_doctor.py --server.port 8502
 
-Tabs: messages (left: the queue, one at a time, most urgent first; right: what
-this doctor already answered), appointments, leave, doctors, departments and
-review rules.
+Doctors see their messages (left: the queue, one at a time, most urgent first;
+right: what they already answered), appointments and leave. Admins run the
+clinic: doctors, departments, leave, patients, logins, review rules, activity.
 """
 from datetime import date, datetime
 
 import requests
 import streamlit as st
 
-from app.config import get_settings
+from app.ui import call, explain, fetch, local, require_login, settings, show_failure
 
-settings = get_settings()
-API = settings.backend_base_url
-
-st.set_page_config(page_title="Doctor Dashboard", page_icon="👩‍⚕️", layout="wide")
-st.title("👩‍⚕️ Doctor Dashboard")
+st.set_page_config(page_title="Clinic Staff", page_icon="👩‍⚕️", layout="wide")
 # st.text shows messages exactly as typed (no Markdown), but doesn't wrap by itself.
 st.markdown("<style>[data-testid='stText'] * {white-space: pre-wrap; overflow-wrap: anywhere; "
             "font-family: inherit}</style>", unsafe_allow_html=True)
+user = require_login("👩‍⚕️ Clinic Staff", ("DOCTOR", "ADMIN"),
+                     "This is the staff page. Patients sign in on the patient page.")
 
 # Set before a rerun, shown after it: anything drawn just before is wiped.
 # The container is always there, or the page below would shift and the tabs would reset.
@@ -29,34 +27,12 @@ with st.container():
         getattr(st, flash[0])(flash[1])
 
 
-def fetch(method: str, path: str, **kwargs) -> requests.Response:
-    r = requests.request(method, f"{API}{path}", **{"timeout": 10, **kwargs})
-    r.raise_for_status()
-    return r
-
-
-def call(method: str, path: str, **kwargs):
-    return fetch(method, path, **kwargs).json()
-
-
-def explain(e: requests.RequestException) -> str:
-    if e.response is None:
-        return f"Could not reach the backend: {e}"
-    try:
-        detail = e.response.json()["detail"]
-    except (ValueError, KeyError):
-        return f"Server error ({e.response.status_code}). Please try again."
-    if isinstance(detail, list):  # validation errors come as a list
-        detail = "; ".join(d["msg"].removeprefix("Value error, ") for d in detail)
-    return str(detail)
-
-
 def save(done: str, method: str, path: str, **kwargs) -> None:
     """Make a change, then reload with a confirmation; on failure say why."""
     try:
         call(method, path, **kwargs)
     except requests.RequestException as e:
-        st.error(explain(e))
+        show_failure(e)
         return
     st.session_state["flash"] = ("success", done)
     st.rerun()
@@ -94,15 +70,16 @@ REJECT_REASONS = ["Wrong information", "Not safe to send", "Doesn't answer the q
 
 
 @st.cache_data(max_entries=40, show_spinner=False)  # files never change
-def file_content(doctor_id: str, file_id: str) -> bytes:
-    return fetch("GET", f"/doctor/files/{file_id}", params={"doctor_id": doctor_id}, timeout=30).content
+def file_content(username: str, file_id: str) -> bytes:
+    """The username is part of the key: this cache is shared by everyone who uses the page."""
+    return fetch("GET", f"/files/{file_id}", timeout=30).content
 
 
 def show_patient_message(m: dict, place: str) -> None:
     st.text(m["text"] or "(no text, only a file)")
     for f in m["attachments"]:
         try:
-            data = file_content(doctor_id, f["file_id"])
+            data = file_content(user["username"], f["file_id"])
         except requests.RequestException as e:
             st.error(f"{f['name']} could not be loaded. {explain(e)}")
             continue
@@ -115,6 +92,25 @@ def show_patient_message(m: dict, place: str) -> None:
                            key=f"{place}_{f['file_id']}")
 
 
+def health_record(mid: str) -> None:
+    """Loaded only when asked for, and once: every look is in the activity log."""
+    if st.button("🩺 Show health record", key=f"record_{mid}"):
+        try:
+            st.session_state["record"] = (mid, call("GET", f"/doctor/health-record/{mid}"))
+        except requests.RequestException as e:
+            show_failure(e)
+    shown_for, r = st.session_state.get("record", (None, None))
+    if shown_for != mid:
+        return
+    with st.container(border=True):
+        st.markdown("**Health record** (from the external system)")
+        st.text(f"{r['name']}, born {r['dob']}")
+        for title, key in (("⚠️ Allergies", "allergies"), ("Medicines", "medications"), ("Conditions", "conditions")):
+            st.text(f"{title}: {', '.join(r[key]) or 'nothing recorded'}")
+        if r["incomplete"]:
+            st.warning("This is not the whole record. Please look in the health record system.")
+
+
 def move(step: int) -> None:
     st.session_state["idx"] = st.session_state.get("idx", 0) + step
 
@@ -122,11 +118,11 @@ def move(step: int) -> None:
 def submit(message_id: str, text: str) -> None:
     try:
         call("POST", f"/doctor/respond/{message_id}",
-             json={"doctor_id": doctor_id, "final_response": text})
+             json={"final_response": text})
         st.session_state["flash"] = ("success", "Sent.")
     except requests.RequestException as e:
         if e.response is None or e.response.status_code != 409:
-            st.error(f"Nothing was sent. {explain(e)}")
+            show_failure(e, "Nothing was sent.")
             return
         st.session_state["flash"] = ("warning", explain(e))
     st.rerun()
@@ -140,7 +136,7 @@ def reject_dialog(mid: str) -> None:
         note = st.text_input("Details (optional)", max_chars=200)
         if st.form_submit_button("Reject draft", type="primary"):
             save("Draft rejected. Please write your own answer.", "POST", f"/doctor/reject/{mid}",
-                 json={"doctor_id": doctor_id, "reason": f"{why}: {note.strip()}" if note.strip() else why})
+                 json={"reason": f"{why}: {note.strip()}" if note.strip() else why})
 
 
 @st.dialog("Escalate this message")
@@ -153,7 +149,7 @@ def escalate_dialog(mid: str) -> None:
         if st.form_submit_button("Make it urgent", type="primary"):
             if reason.strip():
                 save("Escalated.", "POST", f"/doctor/escalate/{mid}",
-                     json={"doctor_id": doctor_id, "reason": reason, "warn_patient": warn})
+                     json={"reason": reason, "warn_patient": warn})
             else:
                 st.error("Please say why, so your colleagues understand.")
 
@@ -171,7 +167,7 @@ def assign_dialog(m: dict) -> None:
         note = st.text_input("Note for the doctor (optional)", max_chars=300)
         if st.form_submit_button("Hand over", type="primary"):
             save(f"Handed over to {active[to]['name']}.", "POST", f"/doctor/assign/{m['message_id']}",
-                 json={"doctor_id": doctor_id, "to_doctor_id": to, "note": note})
+                 json={"to_doctor_id": to, "note": note})
 
 
 def review_line(e: dict) -> str:
@@ -183,9 +179,9 @@ def review_line(e: dict) -> str:
 
 def load_queue() -> list[dict] | None:
     try:
-        return call("GET", "/doctor/queue", params={"doctor_id": doctor_id})
+        return call("GET", "/doctor/queue")
     except requests.RequestException as e:
-        st.error(f"Could not load the queue. {explain(e)}")
+        show_failure(e, "Could not load the queue.")
         return None
 
 
@@ -193,7 +189,7 @@ def load_queue() -> list[dict] | None:
 @st.fragment(run_every="15s")
 def new_message_alert(known: list[str]) -> None:
     try:
-        new = [m for m in call("GET", "/doctor/queue", params={"doctor_id": doctor_id})
+        new = [m for m in call("GET", "/doctor/queue")
                if m["message_id"] not in known]
     except requests.RequestException:
         return  # the next refresh says what is wrong
@@ -235,12 +231,13 @@ def queue_section(queue: list[dict]) -> None:
                 "Emergencies, overdue and unassigned messages are shown to every doctor."))
             if take.button("Take over", key=f"take_{mid}", use_container_width=True):
                 save("This message is now yours.", "POST", f"/doctor/assign/{mid}",
-                     json={"doctor_id": doctor_id, "to_doctor_id": doctor_id})
+                     json={"to_doctor_id": doctor_id})
         st.warning(f"**Why this needs a doctor:** {m.get('hitl_reason') or 'not recorded'}")
         for e in m["review_history"]:
             st.text(review_line(e))
         st.markdown("**Patient message**")
         show_patient_message(m, "queue")
+        health_record(mid)
 
         claims = (m.get("validation") or {}).get("unsupported_claims") or []
         if claims:
@@ -280,15 +277,11 @@ def queue_section(queue: list[dict]) -> None:
 
 # --- Answered messages -------------------------------------------------------
 
-def local(value: str) -> datetime:
-    return datetime.fromisoformat(value).astimezone(settings.tz)
-
-
 def answered_section() -> None:
     try:
-        answered = call("GET", "/doctor/answered", params={"doctor_id": doctor_id})
+        answered = call("GET", "/doctor/answered")
     except requests.RequestException as e:
-        st.error(f"Could not load answered messages. {explain(e)}")
+        show_failure(e, "Could not load answered messages.")
         return
     if not answered:
         st.info("Messages you answer will appear here.")
@@ -325,11 +318,11 @@ def messages_tab() -> None:
 
 # --- Appointments and leave --------------------------------------------------
 
-def load_appointments() -> list[dict]:
+def load_appointments(doctor_id: str) -> list[dict]:
     try:
         return call("GET", f"/doctors/{doctor_id}/appointments")
     except requests.RequestException as e:
-        st.error(explain(e))
+        show_failure(e)
         return []
 
 
@@ -344,7 +337,7 @@ def show_conflicts(appointments: list[dict]) -> None:
 
 def appointments_tab() -> None:
     st.subheader("Upcoming appointments")
-    appointments = load_appointments()
+    appointments = load_appointments(doctor_id)
     show_conflicts(appointments)
     fine = [a for a in appointments if not a["conflict"]]
     for a in fine:
@@ -354,7 +347,7 @@ def appointments_tab() -> None:
 
 
 @st.dialog("Apply for leave")
-def leave_dialog() -> None:
+def leave_dialog(doctor_id: str) -> None:
     with st.form(f"leave_{doctor_id}", border=False):
         first = st.date_input("First day", value=date.today())
         last = st.date_input("Last day", value=None, help="Leave empty for a single day")
@@ -365,8 +358,14 @@ def leave_dialog() -> None:
 
 
 def leave_tab() -> None:
-    list_header("Leave", "Apply for leave", leave_dialog)
-    show_conflicts(load_appointments())
+    doctor_id = user["person_id"]
+    if user["role"] == "ADMIN":
+        doctor_id = st.selectbox("Doctor", list(active), format_func=lambda i: f"{active[i]['name']} ({i})")
+        if not doctor_id:
+            return
+    doctor = active[doctor_id]
+    list_header("Leave", "Apply for leave", lambda: leave_dialog(doctor_id))
+    show_conflicts(load_appointments(doctor_id))
     today = datetime.now(settings.tz).date()
     current = sorted((t for t in doctor["time_off"] if date.fromisoformat(t["end_date"]) >= today),
                      key=lambda t: t["start_date"])
@@ -444,7 +443,7 @@ def rules_tab() -> None:
     try:
         rules = call("GET", "/review-rules")
     except requests.RequestException as e:
-        st.error(explain(e))
+        show_failure(e)
         return
     st.info("These always go to a doctor and can't be switched off: refills, medicine questions, symptoms, medical "
             "advice, unclear messages, anything risky, and answers the AI isn't sure about.")
@@ -466,26 +465,150 @@ def rules_tab() -> None:
                f"{settings.risk_hitl_min_confidence}. Change them in the .env file.")
 
 
+# --- Patients and logins -----------------------------------------------------
+
+@st.dialog("Add a patient")
+def patient_dialog() -> None:
+    with st.form("patient", border=False):
+        name = st.text_input("Full name", max_chars=80)
+        dob = st.date_input("Date of birth", value=None, min_value=date(1900, 1, 1), max_value=date.today())
+        if st.form_submit_button("Save", type="primary"):
+            if name.strip() and dob:
+                save("Patient added. You can create a login for them now.", "POST", "/patients",
+                     json={"name": name, "dob": str(dob)})
+            else:
+                st.error("Please fill in both.")
+
+
+@st.dialog("Health record")
+def link_dialog(p: dict) -> None:
+    st.caption("The patient's ID in the external health record system. It is linked only if the name and "
+               "date of birth match. Leave it empty to remove the link.")
+    with st.form("link", border=False):
+        ehr_id = st.text_input("Record ID", value=p["ehr_id"] or "", max_chars=64)
+        if st.form_submit_button("Save", type="primary"):
+            save("Saved.", "PUT", f"/patients/{p['patient_id']}/health-record", json={"ehr_id": ehr_id})
+
+
+def patients_tab() -> None:
+    list_header("Patients", "Add a patient", patient_dialog)
+    for p in call("GET", "/patients"):
+        linked = f"Health record: {p['ehr_id']}" if p["ehr_id"] else ""
+        if list_item(f"**{p['name']}** ({p['patient_id']}) · born {p['dob']}", linked,
+                     **{f"link_{p['patient_id']}": "Health record"}):
+            link_dialog(p)
+
+
+ROLES = {"PATIENT": "Patient", "DOCTOR": "Doctor", "ADMIN": "Admin"}
+
+
+def new_login(path: str, **kwargs) -> None:
+    """Shows the password on the page, as it can't be read again later."""
+    try:
+        made = call("POST", path, **kwargs)
+    except requests.RequestException as e:
+        show_failure(e)
+        return
+    st.session_state["flash"] = ("success", f"Username `{made['username']}`, password `{made['password']}`. Write it "
+                                 "down now: it is shown only once. They choose their own when they sign in.")
+    st.rerun()
+
+
+@st.dialog("Create a login")
+def login_dialog(people: list[dict]) -> None:
+    names = {p["person_id"]: f"{p['name']} ({ROLES[p['role']]} {p['person_id']})" for p in people}
+    who = st.selectbox("For", [*names, None], format_func=lambda i: names.get(i, "A new admin"))
+    with st.form("login", border=False):
+        name = st.text_input("Name", max_chars=80) if who is None else ""
+        username = st.text_input("Username", max_chars=40, help="Letters, digits, dots, hyphens")
+        if st.form_submit_button("Create", type="primary"):
+            role = next((p["role"] for p in people if p["person_id"] == who), "ADMIN")
+            new_login("/accounts", json={"role": role, "username": username, "person_id": who, "name": name})
+
+
+def logins_tab() -> None:
+    found = call("GET", "/accounts")
+    list_header("Logins", "Create a login", lambda: login_dialog(found["without_login"]))
+    if found["without_login"]:
+        st.caption(f"{len(found['without_login'])} doctors and patients have no login yet.")
+    for a in found["accounts"]:
+        name, state = a["username"], "" if a["active"] else " · switched off"
+        seen = f"last signed in {local(a['last_login_at']):%d %b %Y, %H:%M}" if a["last_login_at"] else "never signed in"
+        person = f" {a['person_id']}" if a["person_id"] else ""
+        buttons = {} if name == user["username"] else {  # their own password is in the menu with their name
+            f"reset_{name}": "New password", f"switch_{name}": "Switch off" if a["active"] else "Switch on"}
+        pressed = list_item(f"**{name}** · {a['name']} · {ROLES[a['role']]}{person}{state}", seen, **buttons)
+        if pressed == f"reset_{name}":
+            new_login(f"/accounts/{name}/reset")
+        elif pressed:
+            save("Saved.", "PUT", f"/accounts/{name}/active/{str(not a['active']).lower()}")
+
+
+# --- Activity and system -----------------------------------------------------
+
+def activity_tab() -> None:
+    st.subheader("Activity")
+    st.caption("Who did what, latest first. Messages themselves are never shown here.")
+    st.dataframe([{"Time": f"{local(a['at']):%d %b %Y, %H:%M:%S}", "Who": f"{a['name']} ({a['username']})",
+                   "Role": ROLES.get(a["role"], ""), "Did": a["action"], "Record": a["target"],
+                   "Result": "ok" if a["ok"] else "refused"} for a in call("GET", "/activity")],
+                 use_container_width=True, hide_index=True)
+
+
+STEPS = {"fetch_context": "Load the chat", "deidentify": "Hide names", "classify_intent_risk": "Understand the message",
+         "appointment_lookup": "Find appointments", "rag_retrieve": "Search and draft", "validate": "Check the draft",
+         "auto_finalize": "Approve automatically", "hitl_queue": "Send to a doctor", "persist": "Save"}
+
+
+@st.fragment(run_every="10s")
+def system_tab() -> None:
+    st.subheader("System")
+    try:
+        s = call("GET", "/system")
+        # On request only: it asks Ollama too, and waits for seconds if that is switched off.
+        checks = call("GET", "/health", timeout=30)["checks"] if st.button("Check all connections") else {}
+    except requests.RequestException as e:
+        show_failure(e)
+        return
+    if not s["workers"]:
+        st.error("No worker is running, so the AI doesn't answer. Restart the backend or run: python -m app.worker")
+    for name, state in checks.items():
+        (st.success if state == "ok" else st.error)(f"{name}: {state}")
+    now = st.columns(4)
+    now[0].metric("Waiting for the AI", s["waiting_for_ai"])
+    now[1].metric("Longest wait", f"{s['longest_wait_seconds']:.0f} s")
+    now[2].metric("With doctors", s["with_doctors"])
+    now[3].metric("Overdue", s["overdue"])
+    st.markdown("**Last 24 hours**")
+    day = st.columns(4)
+    day[0].metric("Messages", s["processed_today"])
+    day[1].metric("Answered by the AI", s["answered_by_ai"])
+    day[2].metric("Average time", "-" if s["average_seconds"] is None else f"{s['average_seconds']:.0f} s")
+    busy, threads = (sum(w[k] for w in s["workers"]) for k in ("busy", "threads"))
+    day[3].metric("Workers busy", f"{busy} of {threads}")
+    if s["step_seconds"]:
+        st.dataframe([{"Step": STEPS.get(n, n), "Average seconds": t} for n, t in s["step_seconds"].items()],
+                     hide_index=True)
+
+
 # --- Page --------------------------------------------------------------------
 
 try:
     all_doctors, departments = call("GET", "/doctors/all"), call("GET", "/departments")
 except requests.RequestException as e:
-    st.error(explain(e))
+    show_failure(e)
     st.stop()
 active = {d["doctor_id"]: d for d in all_doctors if d["active"]}
-if not active:
-    st.error("No doctors found. Run: python -m app.seed")
-    st.stop()
+doctor_id = user["person_id"]  # None for an admin
 
-if st.session_state.get("doctor_id") not in active:
-    st.session_state.pop("doctor_id", None)  # the selected doctor was just deactivated
-doctor_id = st.selectbox("Doctor", list(active), format_func=lambda i: f"{active[i]['name']} ({i})",
-                         key="doctor_id", on_change=lambda: st.session_state.pop("idx", None))
-doctor = active[doctor_id]
-
-PAGES = {"Messages": messages_tab, "Appointments": appointments_tab, "Leave": leave_tab,
-         "Doctors": doctors_tab, "Departments": departments_tab, "Review rules": rules_tab}
+if user["role"] == "ADMIN":
+    PAGES = {"Doctors": doctors_tab, "Departments": departments_tab, "Leave": leave_tab, "Patients": patients_tab,
+             "Logins": logins_tab, "Review rules": rules_tab, "Activity": activity_tab, "System": system_tab}
+else:
+    PAGES = {"Messages": messages_tab, "Appointments": appointments_tab, "Leave": leave_tab}
 for tab, show in zip(st.tabs(list(PAGES)), PAGES.values()):
     with tab:
-        show()
+        try:
+            show()
+        except requests.RequestException as e:
+            show_failure(e)

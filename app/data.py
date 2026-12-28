@@ -83,6 +83,12 @@ class ReviewAction(StrEnum):
     ASSIGN = "ASSIGN"
 
 
+class Role(StrEnum):
+    PATIENT = "PATIENT"
+    DOCTOR = "DOCTOR"
+    ADMIN = "ADMIN"  # runs the clinic, but doesn't read patient messages
+
+
 class Sender(StrEnum):
     PATIENT = "PATIENT"
     CLINIC = "CLINIC"
@@ -140,6 +146,39 @@ class Patient(BaseModel):
     # At most one is set; a doctor already implies a department.
     preferred_doctor_id: Optional[str] = None
     preferred_department_id: Optional[str] = None
+    ehr_id: Optional[str] = None  # this patient's record in the external EHR
+
+
+class PatientIn(BaseModel):
+    name: ShortText
+    dob: date
+
+    @model_validator(mode="after")
+    def _born(self) -> "PatientIn":
+        if not date(1900, 1, 1) <= self.dob <= utcnow().date():
+            raise ValueError("please check the date of birth")
+        return self
+
+
+class PatientStaffView(BaseModel):
+    patient_id: str
+    name: str
+    dob: str
+    ehr_id: Optional[str] = None
+
+
+class EhrLinkIn(BaseModel):
+    ehr_id: Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)] = ""  # empty: unlink
+
+
+class HealthRecord(BaseModel):
+    """From the external EHR. For doctors only: never given to the AI."""
+    name: str
+    dob: str
+    conditions: list[str]
+    medications: list[str]
+    allergies: list[str]
+    incomplete: bool = False
 
 
 class AppointmentEvent(BaseModel):
@@ -288,6 +327,14 @@ class Message(BaseModel):
     resolved_by: Optional[str] = None  # "AUTO" or a doctor_id
     edited: bool = False
 
+    # The queue for the AI: a PENDING message is a job. A worker holds it with a
+    # lease, so if the worker dies another one takes over.
+    urgent: bool = False  # emergency wording: goes first
+    attempts: int = 0
+    lease_until: Optional[datetime] = None
+    started_at: Optional[datetime] = None
+    timings: dict[str, float] = Field(default_factory=dict)  # seconds per step
+
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 
@@ -344,8 +391,11 @@ class FileIn(BaseModel):
     data: str  # base64
 
 
+# patient_id and doctor_id below are filled in by the API from the login. Whatever
+# a request says there is overwritten.
+
 class MessageIn(BaseModel):
-    patient_id: str
+    patient_id: str = ""
     text: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
     files: list[FileIn] = Field(default_factory=list)
 
@@ -357,7 +407,7 @@ class MessageIn(BaseModel):
 
 
 class DoctorRespondIn(BaseModel):
-    doctor_id: str
+    doctor_id: str = ""
     final_response: NonBlankText
 
 
@@ -365,24 +415,24 @@ ReasonText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=
 
 
 class RejectIn(BaseModel):
-    doctor_id: str
+    doctor_id: str = ""
     reason: ReasonText
 
 
 class EscalateIn(BaseModel):
-    doctor_id: str
+    doctor_id: str = ""
     reason: ReasonText
     warn_patient: bool = True  # show the fixed emergency notice
 
 
 class AssignIn(BaseModel):
-    doctor_id: str
+    doctor_id: str = ""
     to_doctor_id: str
     note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] = ""
 
 
 class ProposalReplyIn(BaseModel):
-    patient_id: str
+    patient_id: str = ""
     accept: bool
     option: int = Field(default=0, ge=0)
 
@@ -459,3 +509,106 @@ class MessagePatientView(BaseModel):
             if message.appointment_request:
                 view.choices = message.appointment_request.choices
         return view
+
+
+# --- Clinics, logins and the activity log ------------------------------------
+
+class Clinic(BaseModel):
+    """Each clinic has its own database; only this list and the logins are shared."""
+    clinic_id: Annotated[str, StringConstraints(pattern=r"^[a-z0-9]{2,20}$")]
+    name: ShortText
+
+
+Username = Annotated[str, StringConstraints(
+    strip_whitespace=True, to_lower=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{2,39}$")]
+
+
+class Account(BaseModel):
+    """A login, without its password."""
+    username: str
+    name: str
+    role: Role
+    clinic_id: str
+    person_id: Optional[str] = None  # patient_id or doctor_id
+    active: bool = True
+    must_change_password: bool = False
+    demo: bool = False  # made by app.seed, with the printed password
+    last_login_at: Optional[datetime] = None
+
+
+class User(Account):
+    password_hash: str
+
+
+class LoginIn(BaseModel):
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=200)
+
+
+class RegisterIn(PatientIn):
+    clinic_id: str
+    username: Username
+    password: str = Field(max_length=200)
+
+
+class PasswordIn(BaseModel):
+    old_password: str = Field(max_length=200)
+    new_password: str = Field(max_length=200)
+
+
+class AccountIn(BaseModel):
+    role: Role
+    username: Username
+    person_id: Optional[str] = None  # an existing patient or doctor
+    name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)] = ""  # ADMIN only
+
+
+class Session(BaseModel):
+    token: str
+    user: Account
+    clinic_name: str
+
+
+class NewPassword(BaseModel):
+    """Shown to the admin once."""
+    username: str
+    password: str
+
+
+class Person(BaseModel):
+    role: Role
+    person_id: str
+    name: str
+
+
+class AccountList(BaseModel):
+    accounts: list[Account]
+    without_login: list[Person]
+
+
+class Activity(BaseModel):
+    at: datetime = Field(default_factory=utcnow)
+    username: str
+    name: str = ""
+    role: Optional[Role] = None
+    action: str
+    target: str = ""
+    ok: bool = True
+
+
+class WorkerView(BaseModel):
+    worker_id: str
+    threads: int
+    busy: int
+
+
+class SystemStatus(BaseModel):
+    waiting_for_ai: int
+    longest_wait_seconds: float
+    with_doctors: int
+    overdue: int
+    processed_today: int   # in the last 24 hours
+    answered_by_ai: int
+    average_seconds: Optional[float] = None
+    step_seconds: dict[str, float] = Field(default_factory=dict)
+    workers: list[WorkerView] = Field(default_factory=list)

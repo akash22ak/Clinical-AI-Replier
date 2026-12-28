@@ -33,6 +33,18 @@ class Settings(BaseSettings):
     # App
     backend_base_url: str = "http://localhost:8000"
 
+    # Logins
+    session_hours: int = 12
+    allow_registration: bool = True  # patients can create their own account
+    demo_password: str = ""  # empty: app.seed makes one up and prints it
+
+    # Messages the AI works on at the same time. 0: run `python -m app.worker` separately.
+    worker_threads: int = 2
+
+    # Optional: a health record system that speaks FHIR R4 (see app/ehr.py)
+    ehr_base_url: str = ""
+    ehr_token: str = ""
+
     # HITL routing policy: below these, a doctor reviews the message.
     # `python -m app.evaluate` shows what other values would have done.
     intent_hitl_min_confidence: float = 0.6

@@ -6,20 +6,16 @@ Left: the patient's details and documents. Right: the chat, oldest message on
 top and the message box below it, like any messaging app.
 """
 import base64
-from datetime import datetime
 
 import requests
 import streamlit as st
 
-from app.config import get_settings
 from app.data import MAX_FILE_MB, MAX_FILES
+from app.ui import call, explain, fetch, local, require_login, show_failure
 
-settings = get_settings()
-API = settings.backend_base_url
 FILE_TYPES = ["jpg", "jpeg", "png", "webp", "pdf", "doc", "docx"]
 
 st.set_page_config(page_title="Clinic Patient Portal", page_icon="🏥", layout="wide")
-st.title("🏥 Clinic Patient Portal")
 st.markdown("""<style>
 /* st.text shows messages exactly as typed (no Markdown), but doesn't wrap by itself. */
 [data-testid="stText"] * {white-space: pre-wrap; overflow-wrap: anywhere; font-family: inherit}
@@ -39,40 +35,21 @@ st.markdown("""<style>
 </style>""", unsafe_allow_html=True)
 
 
-def fetch(method: str, path: str, **kwargs) -> requests.Response:
-    r = requests.request(method, f"{API}{path}", **{"timeout": 10, **kwargs})
-    r.raise_for_status()
-    return r
-
-
-def call(method: str, path: str, **kwargs):
-    return fetch(method, path, **kwargs).json()
-
-
-def explain(e: requests.RequestException) -> str:
-    if e.response is None:
-        return "The clinic can't be reached right now. Please try again."
-    try:
-        detail = e.response.json()["detail"]
-    except (ValueError, KeyError):
-        detail = None
-    return detail if isinstance(detail, str) else f"Server error ({e.response.status_code})."
-
-
-def local(value: str) -> datetime:
-    return datetime.fromisoformat(value).astimezone(settings.tz)
+user = require_login("🏥 Clinic Patient Portal", ("PATIENT",), "This is the page for patients. "
+                     "Doctors and clinic staff sign in on the staff page.", register=True)
 
 
 # --- Files -------------------------------------------------------------------
 
 @st.cache_data(max_entries=40, show_spinner=False)  # files never change, and the chat reloads every 5 seconds
-def file_content(patient_id: str, file_id: str) -> bytes:
-    return fetch("GET", f"/patients/{patient_id}/files/{file_id}", timeout=30).content
+def file_content(username: str, file_id: str) -> bytes:
+    """The username is part of the key: this cache is shared by everyone who uses the page."""
+    return fetch("GET", f"/files/{file_id}", timeout=30).content
 
 
 def show_file(f: dict, place: str) -> None:
     try:
-        data = file_content(patient_id, f["file_id"])
+        data = file_content(user["username"], f["file_id"])
     except requests.RequestException:
         st.caption(f"📎 {f['name']} (could not be loaded)")
         return
@@ -87,10 +64,11 @@ def show_file(f: dict, place: str) -> None:
 
 # --- Left: details and documents ---------------------------------------------
 
-def preference_form() -> None:
-    """Suggested first when an appointment request doesn't say who to see."""
+def details() -> None:
+    st.markdown(f"**{user['name']}** · Patient ID {user['person_id']}")
+    # Suggested first when an appointment request doesn't say who to see.
     doctors, departments = call("GET", "/doctors"), call("GET", "/departments")
-    saved = call("GET", f"/patients/{patient_id}/preference")
+    saved = call("GET", "/preference")
     choices = {(None, None): "No preference"}
     choices |= {(None, d["department_id"]): f"Any {d['name']} doctor" for d in departments}
     choices |= {(d["doctor_id"], None): f"{d['name']} ({d['department_name']})" for d in doctors}
@@ -98,10 +76,9 @@ def preference_form() -> None:
     current = (saved["doctor_id"], saved["department_id"])
     picked = st.selectbox(
         "Preferred doctor or department", keys, format_func=choices.get,
-        index=keys.index(current) if current in keys else 0, key=f"preference_{patient_id}")
+        index=keys.index(current) if current in keys else 0)
     if st.button("Save preference"):
-        call("PUT", f"/patients/{patient_id}/preference",
-             json={"doctor_id": picked[0], "department_id": picked[1]})
+        call("PUT", "/preference", json={"doctor_id": picked[0], "department_id": picked[1]})
         st.success("Saved.")
     with st.expander("Our doctors"):
         if doctors:
@@ -111,7 +88,7 @@ def preference_form() -> None:
 
 
 def documents() -> None:
-    files = call("GET", f"/patients/{patient_id}/files")
+    files = call("GET", "/files")
     if not files:
         st.info("Files you attach in the chat are listed here.")
     for f in files:
@@ -123,22 +100,24 @@ def documents() -> None:
 left, right = st.columns(2, gap="large")
 with left:
     details_tab, documents_tab = st.tabs(["👤 My details", "📎 My documents"])
-    with details_tab:
-        patient_id = st.text_input("Patient ID", value="P001", help="Demo patients: P001, P002, P003").strip()
-    for tab, content in ((details_tab, preference_form), (documents_tab, documents)):
+    for tab, content in ((details_tab, details), (documents_tab, documents)):
         with tab:
             try:
-                if patient_id:
-                    content()
+                content()
             except requests.RequestException as e:
-                st.error(explain(e))
+                show_failure(e)
 
 
 # --- Right: the chat ---------------------------------------------------------
 
 def file_box() -> str:
     """The key of the upload box. A new key after sending is the only way to empty it."""
-    return f"files_{patient_id}_{st.session_state.get('sent', 0)}"
+    return f"files_{st.session_state.get('sent', 0)}"
+
+
+def jump_to_end() -> None:
+    """Streamlit leaves the chat where the patient scrolled to. After their own message, show the end."""
+    st.session_state["said"] = st.session_state.get("said", 0) + 1
 
 
 def send(text: str, files: list = ()) -> None:
@@ -149,8 +128,9 @@ def send(text: str, files: list = ()) -> None:
                 st.session_state["error"] = (f"Not sent. {f.name} is larger than {MAX_FILE_MB} MB.", text)
                 return
         call("POST", "/messages", timeout=60, json={
-            "patient_id": patient_id, "text": text,
+            "text": text,
             "files": [{"name": f.name, "data": base64.b64encode(f.getvalue()).decode()} for f in files]})
+        jump_to_end()
         if files:
             # Only then: a button in the chat reruns just the chat, so a new key would
             # reach the upload box late and lose the file the patient picks next.
@@ -171,7 +151,8 @@ def answer_offer(message_id: str, accept: bool, option: int = 0) -> None:
     st.session_state.pop("error", None)
     try:
         call("POST", f"/messages/{message_id}/proposal",
-             json={"patient_id": patient_id, "accept": accept, "option": option})
+             json={"accept": accept, "option": option})
+        jump_to_end()
     except requests.RequestException as e:
         if e.response is None or e.response.status_code != 409:  # 409: already answered; the chat shows how
             st.session_state["error"] = (f"Your answer was not sent. {explain(e)}", "")
@@ -237,15 +218,18 @@ def show_error() -> None:
 @st.fragment(run_every="5s")
 def conversation() -> None:
     try:
-        messages = call("GET", f"/messages/{patient_id}")
+        messages = call("GET", "/messages")
     except requests.RequestException as e:
-        st.error(explain(e))
+        show_failure(e)
         show_error()
         return
     for m in messages:
         if m.get("patient_notice") and not m.get("final_response"):
             st.error(m["patient_notice"], icon="🚨")  # always in sight until a doctor has answered
     chat = sorted((e for m in messages for e in entries(m)), key=lambda e: e[0])
+    # A box at another position is a new one for Streamlit, and a new one starts at the end.
+    if st.session_state.get("said", 0) % 2:
+        st.empty()
     # Streamlit keeps this box scrolled to the end, but only if the messages are directly inside it.
     with st.container(height=480, border=True):
         if not chat:
@@ -268,16 +252,15 @@ def conversation() -> None:
 
 with right:
     st.subheader("Conversation")
-    if patient_id:
-        conversation()
-        attach, write = st.columns([1, 7], vertical_alignment="bottom")
-        with attach.popover("📎", help="Attach a picture, PDF or Word document", use_container_width=True):
-            attached = st.file_uploader(
-                f"Pictures, PDF or Word, up to {MAX_FILES} files of {MAX_FILE_MB} MB", type=FILE_TYPES,
-                accept_multiple_files=True, key=file_box())
-        write.chat_input("Message the clinic", key="typed", max_chars=2000, on_submit=send_typed)
-        if attached:
-            names, only = st.columns([3, 2], vertical_alignment="center")
-            names.text("📎 " + ", ".join(f.name for f in attached))
-            only.button("Send without a message", on_click=send_files, use_container_width=True)
-        st.caption("Files are read by a doctor, not by the AI.")
+    conversation()
+    attach, write = st.columns([1, 7], vertical_alignment="bottom")
+    with attach.popover("📎", help="Attach a picture, PDF or Word document", use_container_width=True):
+        attached = st.file_uploader(
+            f"Pictures, PDF or Word, up to {MAX_FILES} files of {MAX_FILE_MB} MB", type=FILE_TYPES,
+            accept_multiple_files=True, key=file_box())
+    write.chat_input("Message the clinic", key="typed", max_chars=2000, on_submit=send_typed)
+    if attached:
+        names, only = st.columns([3, 2], vertical_alignment="center")
+        names.text("📎 " + ", ".join(f.name for f in attached))
+        only.button("Send without a message", on_click=send_files, use_container_width=True)
+    st.caption("Files are read by a doctor, not by the AI.")

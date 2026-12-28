@@ -476,10 +476,10 @@ def test_stale_offers_do_nothing():
 
 # --- restarts and the upgrade ------------------------------------------------
 
-def test_restart_hands_over_unfinished_messages_only():
+def test_failure_hands_over_unfinished_messages_only():
     f.insert_message(Message(message_id="M1", patient_id="P001", text="x"))
     f.insert_message(Message(message_id="M2", patient_id="P001", text="x", status=MessageStatus.AUTO_SENT))
-    assert c.recover_after_restart() == 1
+    assert [c.fail_to_hitl(i, "why") for i in ("M1", "M2", "M3")] == [True, False, False]
     m = f.get_message("M1")
     assert m.status == MessageStatus.HITL_PENDING and m.assigned_doctor_id == "D001"
     assert f.get_message("M2").status == MessageStatus.AUTO_SENT
@@ -493,7 +493,8 @@ def test_restart_during_a_confirmation_reports_what_really_happened(db, made, st
         c.insert_appointment(Appointment(
             appointment_id="A1", patient_id="P001", doctor_id="D001", start=future(), end=future(),
             history=[AppointmentEvent(action=Act.BOOK, doctor_id="D001", start=future(), message_id=mid)]))
-    c.recover_after_restart()
+    assert c.finish_interrupted_offers() == 0  # it may still be running
+    assert c.finish_interrupted_offers(older_than=timedelta(seconds=-1)) == 1
     assert f.get_message(mid).proposal.status == status
 
 

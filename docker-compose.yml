@@ -1,44 +1,66 @@
 # Optional. Ollama stays on the host so it can use the GPU.
+#   docker compose up -d --build
+#   docker compose run --rm worker python -m app.seed
+#   docker compose run --rm worker python -m app.rag.retriever
+# More messages at a time:  docker compose up -d --scale worker=3
+x-app: &app
+  build: .
+  image: clinic-ai-replier
+  env_file: .env
+  restart: unless-stopped
+  environment: &env
+    MONGODB_URI: mongodb://mongo:27017
+    OLLAMA_BASE_URL: http://host.docker.internal:11434
+    CHROMA_PERSIST_DIR: /state/chroma_store
+    CHECKPOINT_DB_PATH: /state/checkpoints.sqlite
+    BACKEND_BASE_URL: http://backend:8000
+    WORKER_THREADS: "0"  # the backend only answers requests; the worker service runs the AI
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  volumes:
+    - app_state:/state
+
 services:
-  mongo:
+  mongo:  # no published port: only the other services can reach it
     image: mongo:7
+    restart: unless-stopped
     volumes:
       - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      retries: 10
 
   backend:
-    build: .
-    env_file: .env
-    environment:
-      MONGODB_URI: mongodb://mongo:27017
-      OLLAMA_BASE_URL: http://host.docker.internal:11434
-      CHROMA_PERSIST_DIR: /state/chroma_store
-      CHECKPOINT_DB_PATH: /state/checkpoints.sqlite
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    volumes:
-      - app_state:/state
+    <<: *app
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"  # for the health check on this computer
     depends_on:
-      - mongo
+      mongo:
+        condition: service_healthy
+
+  worker:
+    <<: *app
+    command: python -m app.worker
+    environment:
+      <<: *env
+      WORKER_THREADS: "2"
+    stop_signal: SIGTERM
+    depends_on:
+      mongo:
+        condition: service_healthy
 
   patient-ui:
-    build: .
-    command: streamlit run streamlit_patient.py --server.address 0.0.0.0 --server.port 8501
-    env_file: .env
-    environment:
-      BACKEND_BASE_URL: http://backend:8000
+    <<: *app
+    command: streamlit run streamlit_patient.py --server.address 0.0.0.0 --server.port 8501 --server.maxUploadSize 10
     ports:
       - "8501:8501"
     depends_on:
       - backend
 
-  doctor-ui:
-    build: .
+  staff-ui:
+    <<: *app
     command: streamlit run streamlit_doctor.py --server.address 0.0.0.0 --server.port 8502
-    env_file: .env
-    environment:
-      BACKEND_BASE_URL: http://backend:8000
     ports:
       - "8502:8502"
     depends_on:

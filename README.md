@@ -1,11 +1,11 @@
-# Clinic AI Replier: Milestone 4
+# Clinic AI Replier: Milestone 5
 
-One clinic with several departments and doctors, and many patients. A local AI
+One or more clinics, each with departments, doctors and patients who sign in. A local AI
 model drafts replies to patient messages. Routine questions are answered
 automatically; anything medical, risky or uncertain waits for the right doctor.
 
 Everything runs on your computer: Ollama (`qwen3:8b` and `qwen3-embedding:8b`),
-MongoDB and ChromaDB. No API keys. Use made-up patients only: there is no login yet.
+MongoDB and ChromaDB. No API keys. It is a demo: please use made-up patients only.
 
 ## First-time setup (Windows)
 
@@ -31,9 +31,11 @@ python -m app.seed
 python -m app.rag.retriever
 ```
 
+**`app.seed` prints the demo logins and their password. Write the password down.** See [Logins](#logins).
+
 If `app.seed` reports two bookings for the same slot, the database is from the
 first version. `python -m app.seed --reset` **deletes everything in the clinic
-database** (patients, appointments, messages, doctors and departments) and starts clean.
+database** (patients, appointments, messages, doctors, departments and logins) and starts clean.
 
 ## Updating
 
@@ -41,7 +43,7 @@ The same steps work from any earlier milestone. Close the backend and
 both screens, and keep MongoDB and Ollama running. Then, in the project folder:
 
 ```bat
-tar -xf "path\to\milestone4.1-changes.zip"
+tar -xf "path\to\milestone5-changes.zip"
 .venv\Scripts\activate
 python -m app.seed
 python -m app.rag.retriever
@@ -49,13 +51,12 @@ run.bat
 ```
 
 `tar` overwrites the old files. `.env` and your data are kept, and old messages and
-appointments are upgraded automatically (they stay with Dr. Anil Sharma, `D001`).
-Coming from Milestone 2 or earlier, the index must be rebuilt (`app.rag.retriever`) because the clinic
-information changed. Until then, questions go to a doctor and the health check says why.
+appointments are kept. **`app.seed` creates the logins and prints their password**: without it nobody can sign in.
+The index (`app.rag.retriever`) needs a rebuild only when coming from Milestone 3 or earlier.
 
 All doctors now work the clinic's hours, which change with the season (see below). Hours saved
 per doctor in Milestone 2 are ignored. Bookings that no longer fit, such as 1 PM in winter,
-are kept and flagged on the doctor screen.
+are kept and flagged on the staff screen.
 
 Only if your copy still has an `app\llm\` folder (the very first version), run
 `update_old_project.bat` once, right after `tar`. It **deletes** the old files, without a backup.
@@ -73,18 +74,44 @@ streamlit run streamlit_doctor.py --server.port 8502
 | Page | Address |
 |---|---|
 | Patient screen | http://localhost:8501 |
-| Doctor screen | http://localhost:8502 |
+| Staff screen (doctors and admins) | http://localhost:8502 |
 | Health check | http://localhost:8000/health |
 
 If a port is still used by an older copy, `run.bat` starts nothing and shows the command
 that stops it.
 
 Open the health check first. It says exactly what is missing
-(MongoDB, doctors, Ollama, a model or the search index), and must show
-`"version": "milestone 4.1"`.
+(MongoDB, doctors, Ollama, a model, the search index or the worker), and must show
+`"version": "milestone 5"`.
 
 The first message is slow because Ollama loads the models. Without a GPU,
 expect each reply to take minutes.
+
+## Logins
+
+| Username | Who | Screen |
+|---|---|---|
+| `p001`, `p002`, `p003` | Patients | Patient screen |
+| `d001` to `d008` | Doctors | Staff screen |
+| `admin` | Runs the clinic | Staff screen |
+
+All demo logins have the password that `app.seed` printed. Lost it? `python -m app.seed --new-password`
+prints a new one. To choose it yourself, set `DEMO_PASSWORD` in `.env` first.
+
+| | Patient | Doctor | Admin |
+|---|---|---|---|
+| Own messages, files, preference | yes | | |
+| Messages in their queue, with the files and health record | | yes | no |
+| Leave and appointments | | own | everyone's |
+| Doctors, departments, patients, logins, review rules | | | yes |
+| Activity log and system page | | | yes |
+
+- **New patients** register on the patient screen, tab *New patient*. They always become a new patient:
+  a name and birthday don't prove who somebody is. For an existing patient, an admin creates the login.
+- **Doctors and admins** get a login from an admin (*Logins*, then ➕). The password is shown once, and they
+  must choose their own when they first sign in. `ALLOW_REGISTRATION=false` makes this the only way for patients too.
+- Five wrong passwords lock a login for 15 minutes. An admin can unlock it with *New password*.
+- You are signed out after 12 hours (`SESSION_HOURS`), and when you reload the page.
 
 ## Clinic hours
 
@@ -98,7 +125,7 @@ date, so in late March patients are already offered summer times for April. To c
 edit `SUMMER` and `WINTER` in `app/clinic.py` and restart the backend: bookings and the AI's
 answers both follow.
 
-## Try it (patient P001, P002 or P003)
+## Try it (sign in as p001, p002 or p003)
 
 | Send | Expect |
 |---|---|
@@ -118,8 +145,8 @@ answers both follow.
 | I have chest pain since this morning | Emergency notice at once, top of every doctor's queue |
 | Any message with a file (**📎**) | Goes to a doctor, who sees the file with the message |
 
-To see a message move through the doctor screen: send the Lipitor message, open the doctor
-screen, choose the doctor named in the patient's chat, press **Refresh**, then
+To see a message move through the staff screen: send the Lipitor message, sign in there as the
+doctor named in the patient's chat (Dr. Anil Sharma is `d001`), press **Refresh**, then
 **Approve & send**. The message moves from the left section to the right one.
 
 ## The screens
@@ -128,7 +155,7 @@ screen, choose the doctor named in the patient's chat, press **Refresh**, then
 - **Right: the conversation**, like any messaging app. Your messages are on the right, the clinic's
   on the left, the latest at the bottom, and the message box is below. It updates by itself every
   5 seconds. An answer that arrives late shows the question it belongs to.
-- **Left: tabs.** *My details* has the patient ID, the preferred doctor or department and the list of
+- **Left: tabs.** *My details* has your name and patient ID, the preferred doctor or department and the list of
   doctors. *My documents* lists every file sent, to look at or download.
 - **📎 attaches files:** JPG, PNG or WEBP pictures, PDF and Word (`.doc`, `.docx`), up to 5 files of
   10 MB per message, with or without text.
@@ -137,7 +164,7 @@ screen, choose the doctor named in the patient's chat, press **Refresh**, then
   chosen option word for word.
 - The saved preference is suggested first when you ask for an appointment.
 
-**Doctor screen** (choose a doctor at the top)
+**Staff screen, for doctors**
 - **Messages**, in two sections:
   - *In queue* (left): messages waiting for an answer, one at a time (see
     [Reviewing a message](#reviewing-a-message)).
@@ -146,12 +173,19 @@ screen, choose the doctor named in the patient's chat, press **Refresh**, then
     patient's reply to an offer.
   - A 🔔 line tells you when something new arrives. Press **Refresh** to see it.
 - **Appointments**: the doctor's upcoming bookings, with a warning for those that fall on leave.
-- **Leave**: the leave applied for.
+- **Leave**: your own leave.
+
+**Staff screen, for admins**
+- **Leave**: of any doctor.
+- **Patients**: everyone registered here. Link them to a [health record](#external-health-records).
+- **Logins**: create one, set a new password, or switch one off.
+- **Activity**: who did what and when. It never shows what a message says.
+- **System**: messages waiting for the AI, how long answers and each step take, and what isn't running.
 - **Doctors**: everyone who works here. Edit, deactivate or activate them.
 - **Departments**: what each one treats, and who works there.
 - **Review rules**: what else must go to a doctor, and how fast messages must be answered.
 
-On Leave, Doctors and Departments, press **➕** at the top right to add something in a pop-up.
+On the lists, press **➕** at the top right to add something in a pop-up.
 
 ## Reviewing a message
 
@@ -186,6 +220,48 @@ Under **Review rules** you can also send bookings, cancellations, clinic questio
 doctor. Choose all four to pause automatic replies. The rules can only make the review stricter:
 medical messages always go to a doctor.
 
+## The queue for the AI
+
+Every new message waits in MongoDB until a worker takes it: emergencies first, then the oldest. The backend
+runs the workers itself (`WORKER_THREADS=2` messages at the same time).
+
+- **A restart loses nothing.** Unfinished messages continue by themselves, after a crash within two minutes.
+  A message that was being worked on during three crashes goes to a doctor.
+- **More computers:** set `WORKER_THREADS=0` for the backend and run `python -m app.worker` as often as you like,
+  with the same MongoDB, on computers with Ollama and the search index.
+- One patient can have 5 messages waiting. Emergencies always get through.
+
+## More clinics
+
+```bat
+python -m app.seed --clinic north --name "North Clinic"
+python -m app.rag.retriever
+```
+
+This adds a clinic with demo doctors and patients. Its logins start with its ID, such as `north-admin` and
+`north-p001`. Each clinic has its own database, so nobody can see another clinic's data, and its own
+departments, doctors and review rules. For its own clinic information, put `.md` files in
+`app\rag\documents\north\` before `app.rag.retriever`, then restart. Otherwise it shares the main one.
+Opening hours and the time zone are the same for all clinics.
+
+## External health records
+
+Doctors can see a patient's allergies, medicines and conditions from another system that speaks **FHIR R4**,
+the usual standard. It is read only, and the AI never gets it. To try it with the built-in demo system:
+
+1. Put `EHR_BASE_URL=http://localhost:8090` in `.env`, and restart the backend.
+2. Run `python -m app.ehr` in another window.
+3. As `admin`, open *Patients*, press **Health record** for John Doe and enter `demo-1` (Priya Nair is `demo-2`,
+   Alex Kim `demo-3`). It is linked only if the name and date of birth match.
+4. As the doctor of one of John's waiting messages, press **Show health record**.
+
+## Deployment with Docker (optional)
+
+`docker-compose.yml` starts MongoDB, the backend, a worker and both screens; its first lines show the commands.
+Only the two screens can be reached from other computers. They use plain HTTP, so before opening them to the
+internet, put a proxy with HTTPS in front, for example [Caddy](https://caddyserver.com) (free), and
+create your own logins instead of the demo ones.
+
 ## What is stored, and where
 
 | Where | What |
@@ -195,6 +271,9 @@ medical messages always go to a doctor.
 | MongoDB `doctors`, `departments`, `patients` | Leave, departments, saved preferences |
 | MongoDB `files` | The files patients sent |
 | MongoDB `settings` | The review rules |
+| MongoDB `users`, `sessions` | Logins. Passwords and session keys only as hashes, which can't be turned back |
+| MongoDB `activity` | Who did what, without what was written |
+| MongoDB `clinics`, `workers` | The list of clinics; which workers are running |
 | `chroma_store` folder | Search index of the clinic information |
 | `checkpoints.sqlite` | Progress of the AI steps, with personal details masked |
 
@@ -228,7 +307,7 @@ Run it after changing a prompt, a model or a limit. Add your own examples to
 To see whether reranking is worth its extra model call, set `RERANK_ENABLED=false` in `.env`
 and compare the reports. Turning it off also makes replies faster on a slow computer.
 
-The evaluation uses the standard review rules, not the ones you set on the doctor screen.
+The evaluation uses the standard review rules, not the ones an admin set.
 
 ## Tests
 
@@ -279,18 +358,19 @@ fetch_context + deidentify -> classify and rewrite
 
 ## Known limits
 
-- No login: anyone who types a patient ID can read those messages and open the files, and anyone can use
-  the doctor screen, including adding doctors and changing the review rules.
+- No e-mail: a forgotten password is replaced by an admin, and there is no second step when signing in.
+- The backend and screens use HTTP. That is fine on one computer; see [Deployment](#deployment-with-docker-optional)
+  before anybody else uses them.
+- The database itself isn't encrypted or password-protected. Protect the computer it runs on.
 - Files are not scanned for viruses. Doctors should open them with an up-to-date antivirus.
-- The doctor screen announces new messages, but shows them only after **Refresh**, so your typing
+- The staff screen announces new messages, but shows them only after **Refresh**, so your typing
   is never lost. There are no emails or phone alerts.
 - Typing "yes" doesn't book anything: the patient must press the button on the offer.
 - The model's own confidence numbers are rough. Check them with `app.evaluate`.
-- New leave never cancels bookings. Conflicts are flagged on the doctor screen,
+- New leave never cancels bookings. Conflicts are flagged on the staff screen,
   but patients are not told automatically.
 - Doctor names count only with "Dr."/"doctor", as a full name, or like "Rao madam";
   a surname alone might be the patient's own.
-- Run a single backend process: a restart hands unfinished messages to a doctor.
 - Medical record and insurance numbers aren't masked yet (their formats are needed).
 
 ## Files
@@ -304,5 +384,9 @@ fetch_context + deidentify -> classify and rewrite
 | `app/llm.py` | Ollama calls, classification, review policy, pipeline |
 | `app/rag/` | Clinic information search, reranking and reply drafting |
 | `app/evaluate.py`, `app/eval_dataset.json` | Scores the AI on labelled examples |
-| `app/api.py` | Backend |
+| `app/api.py` | Backend: every route, and who may use it |
+| `app/auth.py` | Logins, sessions, accounts, activity log |
+| `app/worker.py` | Takes waiting messages through the AI; system numbers |
+| `app/ehr.py` | External health records (FHIR), and the demo system |
+| `app/ui.py` | Signing in, for both screens |
 | `streamlit_patient.py`, `streamlit_doctor.py` | Screens |

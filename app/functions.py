@@ -11,11 +11,13 @@ import io
 import re
 import uuid
 import zipfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import timedelta
 from functools import lru_cache
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
-from pymongo import AsyncMongoClient, MongoClient
+from pymongo import AsyncMongoClient, MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
 from app.config import get_settings
@@ -24,10 +26,12 @@ from app.data import (
     MAX_FILES,
     AppointmentStatus,
     Attachment,
+    Clinic,
     FileIn,
     Message,
     MessageStatus,
     Patient,
+    PatientIn,
     ReviewEvent,
     StoredFile,
     utcnow,
@@ -38,22 +42,72 @@ NO_ID = {"_id": 0}
 
 # --- Clients, collections, ids -----------------------------------------------
 
+MONGO_WAIT_MS = 8000  # the screens give up after 10 seconds
+
+
 @lru_cache
 def get_client() -> MongoClient:
-    return MongoClient(get_settings().mongodb_uri, tz_aware=True)
+    return MongoClient(get_settings().mongodb_uri, tz_aware=True, serverSelectionTimeoutMS=MONGO_WAIT_MS)
 
 
 @lru_cache
 def get_async_client() -> AsyncMongoClient:
-    return AsyncMongoClient(get_settings().mongodb_uri, tz_aware=True)
+    return AsyncMongoClient(get_settings().mongodb_uri, tz_aware=True, serverSelectionTimeoutMS=MONGO_WAIT_MS)
+
+
+# One database per clinic, instead of a clinic_id in every query: a query that
+# forgets the filter would show one clinic the patients of another. The API sets
+# the clinic from the login, the worker from the queue it takes a message from.
+MAIN_CLINIC = "main"
+_clinic: ContextVar[str] = ContextVar("clinic", default=MAIN_CLINIC)
+
+
+def current_clinic() -> str:
+    return _clinic.get()
+
+
+def enter_clinic(clinic_id: str) -> None:
+    """For the rest of this request."""
+    _clinic.set(clinic_id)
+
+
+@contextmanager
+def use_clinic(clinic_id: str) -> Iterator[None]:
+    token = _clinic.set(clinic_id)
+    try:
+        yield
+    finally:
+        _clinic.reset(token)
+
+
+def _database() -> str:
+    # The first clinic keeps the database older versions used.
+    main = get_settings().mongodb_db_name
+    return main if _clinic.get() == MAIN_CLINIC else f"{main}_{_clinic.get()}"
 
 
 def _col(name: str):
-    return get_client()[get_settings().mongodb_db_name][name]
+    return get_client()[_database()][name]
 
 
 def _acol(name: str):
-    return get_async_client()[get_settings().mongodb_db_name][name]
+    return get_async_client()[_database()][name]
+
+
+def _shared(name: str):
+    """What isn't inside a clinic: clinics, users, sessions, login attempts, workers."""
+    return get_client()[get_settings().mongodb_db_name][name]
+
+
+def list_clinics() -> list[Clinic]:
+    found = [Clinic(**d) for d in _shared("clinics").find({}, NO_ID).sort("name", 1)]
+    if MAIN_CLINIC not in {c.clinic_id for c in found}:
+        found.insert(0, Clinic(clinic_id=MAIN_CLINIC, name="Main Clinic"))
+    return found
+
+
+def save_clinic(clinic: Clinic) -> None:
+    _shared("clinics").update_one({"clinic_id": clinic.clinic_id}, {"$set": clinic.model_dump()}, upsert=True)
 
 
 def new_message_id() -> str:
@@ -72,8 +126,22 @@ def new_file_id() -> str:
     return f"F{uuid.uuid4().hex.upper()}"
 
 
+def ensure_shared_indexes() -> None:
+    _shared("clinics").create_index("clinic_id", unique=True)
+    _shared("users").create_index("username", unique=True)
+    _shared("users").create_index(  # one login per patient or doctor
+        [("clinic_id", 1), ("person_id", 1)], unique=True, partialFilterExpression={"person_id": {"$exists": True}})
+    _shared("sessions").create_index("token_hash", unique=True)
+    # MongoDB deletes these by itself once the time in the field has passed.
+    _shared("sessions").create_index("expires_at", expireAfterSeconds=0)
+    _shared("login_attempts").create_index("username", unique=True)
+    _shared("login_attempts").create_index("until", expireAfterSeconds=0)
+    _shared("workers").create_index("at", expireAfterSeconds=24 * 3600)
+
+
 def ensure_indexes() -> None:
-    """Idempotent. Also upgrades a database created by the first version."""
+    """For the current clinic. Idempotent. Also upgrades a database created by the first version."""
+    _col("activity").create_index([("at", -1)])
     _col("patients").create_index("patient_id", unique=True)
     _col("departments").create_index("department_id", unique=True)
     _col("doctors").create_index("doctor_id", unique=True)
@@ -121,6 +189,11 @@ def ensure_indexes() -> None:
         name="status_1",
         partialFilterExpression={"status": MessageStatus.HITL_PENDING.value},
     )
+    messages.create_index(
+        [("urgent", -1), ("created_at", 1)],
+        name="ai_queue",
+        partialFilterExpression={"status": MessageStatus.PENDING.value},
+    )
 
 
 # --- Patients ----------------------------------------------------------------
@@ -140,6 +213,27 @@ def add_patient_if_missing(patient: Patient) -> None:
     _col("patients").update_one(
         {"patient_id": patient.patient_id}, {"$setOnInsert": patient.model_dump()}, upsert=True
     )
+
+
+def add_patient(payload: PatientIn) -> Patient:
+    for _ in range(5):  # two people registering at once would pick the same number
+        numbers = [int(p.patient_id[1:]) for p in list_patients() if re.fullmatch(r"P\d+", p.patient_id)]
+        patient = Patient(patient_id=f"P{max(numbers, default=0) + 1:03d}", name=payload.name, dob=str(payload.dob))
+        try:
+            _col("patients").insert_one(patient.model_dump())
+            return patient
+        except DuplicateKeyError:
+            continue
+    raise RuntimeError("Could not add the patient. Please try again.")
+
+
+def delete_patient(patient_id: str) -> None:
+    """Only for a registration that failed halfway."""
+    _col("patients").delete_one({"patient_id": patient_id})
+
+
+def list_patients() -> list[Patient]:
+    return [Patient(**d) for d in _col("patients").find({}, NO_ID).sort("patient_id", 1)]
 
 
 def set_patient_preference(
@@ -296,3 +390,33 @@ def update_message(
         query["status"] = expected_status.value
     result = _col("messages").update_one(query, _update_op(updates, new_status, event))
     return result.matched_count == 1
+
+
+# --- The queue for the AI ----------------------------------------------------
+
+LEASE = timedelta(minutes=2)  # renewed while a worker is busy with the message
+
+
+def claim_next_message() -> Optional[Message]:
+    """
+    The next message of the current clinic: emergencies first, then the oldest.
+    One atomic step, so two workers never get the same one.
+    """
+    now = utcnow()
+    doc = _col("messages").find_one_and_update(
+        {"status": MessageStatus.PENDING.value,
+         "$or": [{"lease_until": None}, {"lease_until": {"$lt": now}}]},
+        {"$set": {"lease_until": now + LEASE, "started_at": now}, "$inc": {"attempts": 1}},
+        sort=[("urgent", -1), ("created_at", 1)], return_document=ReturnDocument.AFTER)
+    return Message(**{k: v for k, v in doc.items() if k != "_id"}) if doc else None
+
+
+def set_lease(message_id: str, held: bool) -> None:
+    """Keep the message, or give it back so another worker can take it at once."""
+    _col("messages").update_one(
+        {"message_id": message_id, "status": MessageStatus.PENDING.value},
+        {"$set": {"lease_until": utcnow() + LEASE if held else None}})
+
+
+def count_unfinished(patient_id: str) -> int:
+    return _col("messages").count_documents({"patient_id": patient_id, "status": MessageStatus.PENDING.value})
