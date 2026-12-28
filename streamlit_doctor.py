@@ -29,10 +29,14 @@ with st.container():
         getattr(st, flash[0])(flash[1])
 
 
-def call(method: str, path: str, **kwargs):
-    r = requests.request(method, f"{API}{path}", timeout=10, **kwargs)
+def fetch(method: str, path: str, **kwargs) -> requests.Response:
+    r = requests.request(method, f"{API}{path}", **{"timeout": 10, **kwargs})
     r.raise_for_status()
-    return r.json()
+    return r
+
+
+def call(method: str, path: str, **kwargs):
+    return fetch(method, path, **kwargs).json()
 
 
 def explain(e: requests.RequestException) -> str:
@@ -89,6 +93,28 @@ REJECT_REASONS = ["Wrong information", "Not safe to send", "Doesn't answer the q
                   "Unclear or wrong tone", "Other"]
 
 
+@st.cache_data(max_entries=40, show_spinner=False)  # files never change
+def file_content(doctor_id: str, file_id: str) -> bytes:
+    return fetch("GET", f"/doctor/files/{file_id}", params={"doctor_id": doctor_id}, timeout=30).content
+
+
+def show_patient_message(m: dict, place: str) -> None:
+    st.text(m["text"] or "(no text, only a file)")
+    for f in m["attachments"]:
+        try:
+            data = file_content(doctor_id, f["file_id"])
+        except requests.RequestException as e:
+            st.error(f"{f['name']} could not be loaded. {explain(e)}")
+            continue
+        if f["content_type"].startswith("image/"):
+            try:
+                st.image(data, width=360)
+            except Exception:  # a damaged picture must not break the page
+                st.caption("This picture can't be shown.")
+        st.download_button(f"📎 {f['name']}", data, file_name=f["name"], mime=f["content_type"],
+                           key=f"{place}_{f['file_id']}")
+
+
 def move(step: int) -> None:
     st.session_state["idx"] = st.session_state.get("idx", 0) + step
 
@@ -119,13 +145,14 @@ def reject_dialog(mid: str) -> None:
 
 @st.dialog("Escalate this message")
 def escalate_dialog(mid: str) -> None:
-    st.caption("It becomes urgent: first in every doctor's queue, until somebody answers it.")
+    st.caption("It becomes urgent: first in the queue of every doctor in the same department, until one of them "
+               "answers it. If no colleague is there today, every doctor sees it.")
     with st.form(f"escalate_{mid}", border=False):
         reason = st.text_input("Why is it urgent?", max_chars=300)
         warn = st.checkbox("Show the patient the emergency notice now", value=True)
         if st.form_submit_button("Make it urgent", type="primary"):
             if reason.strip():
-                save("Escalated to every doctor.", "POST", f"/doctor/escalate/{mid}",
+                save("Escalated.", "POST", f"/doctor/escalate/{mid}",
                      json={"doctor_id": doctor_id, "reason": reason, "warn_patient": warn})
             else:
                 st.error("Please say why, so your colleagues understand.")
@@ -150,7 +177,7 @@ def assign_dialog(m: dict) -> None:
 def review_line(e: dict) -> str:
     """One step of the review, for the doctors."""
     did = {"APPROVE": "approved the draft", "EDIT": "wrote the answer", "REJECT": "rejected the draft",
-           "ESCALATE": "escalated this", "ASSIGN": f"handed this to {e.get('to_name') or 'everyone'}"}[e["action"]]
+           "ESCALATE": f"escalated this to {e.get('to_name') or 'every doctor'}", "ASSIGN": f"handed this to {e.get('to_name') or 'everyone'}"}[e["action"]]
     return f"{local(e['at']):%d %b, %H:%M} · {e['by_name']} {did}" + (f": {e['note']}" if e["note"] else "")
 
 
@@ -203,8 +230,9 @@ def queue_section(queue: list[dict]) -> None:
                     f" | **Risk:** {risk}")
         if m.get("assigned_doctor_id") != doctor_id:
             info, take = st.columns([3, 1], vertical_alignment="center")
-            info.info(f"Assigned to {m.get('assigned_doctor_name') or 'no one'}. "
-                      "Urgent, overdue and unassigned messages are shown to every doctor.")
+            info.info(f"Assigned to {m.get('assigned_doctor_name') or 'no one'}. " + (
+                "It was escalated to your department." if m["shared_with"] == "DEPARTMENT" else
+                "Emergencies, overdue and unassigned messages are shown to every doctor."))
             if take.button("Take over", key=f"take_{mid}", use_container_width=True):
                 save("This message is now yours.", "POST", f"/doctor/assign/{mid}",
                      json={"doctor_id": doctor_id, "to_doctor_id": doctor_id})
@@ -212,7 +240,7 @@ def queue_section(queue: list[dict]) -> None:
         for e in m["review_history"]:
             st.text(review_line(e))
         st.markdown("**Patient message**")
-        st.text(m["text"])
+        show_patient_message(m, "queue")
 
         claims = (m.get("validation") or {}).get("unsupported_claims") or []
         if claims:
@@ -244,7 +272,7 @@ def queue_section(queue: list[dict]) -> None:
                          help="Throw this draft away and write your own answer"):
             reject_dialog(mid)
         if up.button("Escalate", key=f"escalate_{mid}", disabled=m["priority"] == "URGENT",
-                     use_container_width=True, help="Make it urgent for every doctor"):
+                     use_container_width=True, help="Make it urgent for the whole department"):
             escalate_dialog(mid)
         if over.button("Hand over", key=f"assign_{mid}", use_container_width=True, help="Give it to another doctor"):
             assign_dialog(m)
@@ -270,7 +298,7 @@ def answered_section() -> None:
         when = local(m["status_history"][-1]["at"])
         with st.expander(f"✅ {when:%d %b, %H:%M} · {m['patient_id']}"):
             st.caption(f"Patient message, {local(m['created_at']):%d %b, %H:%M}")
-            st.text(m["text"])
+            show_patient_message(m, "answered")
             st.caption("Your answer" + (" (you edited the AI draft)" if m["edited"] and m.get("draft_response") else ""))
             st.text(m["final_response"])
             for e in m["review_history"][:-1]:  # the last step is the answer itself

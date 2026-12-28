@@ -41,7 +41,7 @@ The same steps work from any earlier milestone. Close the backend and
 both screens, and keep MongoDB and Ollama running. Then, in the project folder:
 
 ```bat
-tar -xf "path\to\milestone4-changes.zip"
+tar -xf "path\to\milestone4.1-changes.zip"
 .venv\Scripts\activate
 python -m app.seed
 python -m app.rag.retriever
@@ -66,7 +66,7 @@ Double-click `run.bat`, or use three terminals:
 
 ```bat
 uvicorn app.api:app --port 8000
-streamlit run streamlit_patient.py
+streamlit run streamlit_patient.py --server.maxUploadSize 10
 streamlit run streamlit_doctor.py --server.port 8502
 ```
 
@@ -81,7 +81,7 @@ that stops it.
 
 Open the health check first. It says exactly what is missing
 (MongoDB, doctors, Ollama, a model or the search index), and must show
-`"version": "milestone 4"`.
+`"version": "milestone 4.1"`.
 
 The first message is slow because Ollama loads the models. Without a GPU,
 expect each reply to take minutes.
@@ -116,6 +116,7 @@ answers both follow.
 | Please cancel my appointment | Asks you to confirm, then cancels |
 | Can you renew my Lipitor? | Goes to one doctor; the reply appears once approved |
 | I have chest pain since this morning | Emergency notice at once, top of every doctor's queue |
+| Any message with a file (**📎**) | Goes to a doctor, who sees the file with the message |
 
 To see a message move through the doctor screen: send the Lipitor message, open the doctor
 screen, choose the doctor named in the patient's chat, press **Refresh**, then
@@ -124,14 +125,17 @@ screen, choose the doctor named in the patient's chat, press **Refresh**, then
 ## The screens
 
 **Patient screen**
-- Send messages and read the conversation, which updates by itself every 5 seconds. The newest
-  entry is on top: your button choices and the results too. An answer that arrives late comes on
-  top with the question it belongs to.
+- **Right: the conversation**, like any messaging app. Your messages are on the right, the clinic's
+  on the left, the latest at the bottom, and the message box is below. It updates by itself every
+  5 seconds. An answer that arrives late shows the question it belongs to.
+- **Left: tabs.** *My details* has the patient ID, the preferred doctor or department and the list of
+  doctors. *My documents* lists every file sent, to look at or download.
+- **📎 attaches files:** JPG, PNG or WEBP pictures, PDF and Word (`.doc`, `.docx`), up to 5 files of
+  10 MB per message, with or without text.
 - A request that names no doctor or department is asked for one before any time is offered.
 - Appointment offers have one button per time, plus **No, thanks**. The chat then shows the
   chosen option word for word.
-- *Our doctors and my preference* lists the doctors and saves a preferred doctor or
-  department, which is suggested first when you ask for an appointment.
+- The saved preference is suggested first when you ask for an appointment.
 
 **Doctor screen** (choose a doctor at the top)
 - **Messages**, in two sections:
@@ -155,9 +159,14 @@ On Leave, Doctors and Departments, press **➕** at the top right to add somethi
 |---|---|
 | **Approve & send** | Sends the draft. Change the text first to send your own words; that removes an appointment offer. |
 | **Reject** | Throws the draft away and records why. The message stays in the queue until you write an answer. |
-| **Escalate** | Makes the message urgent: first in every doctor's queue. You can show the patient the emergency notice at the same time. |
+| **Escalate** | Makes the message urgent: first in the queue of every doctor in the same department. You can show the patient the emergency notice at the same time. |
 | **Hand over** | Gives the message to a colleague, with a note. Doctors on leave today can't be chosen. |
-| **Take over** | Makes a message that is shown to everyone yours. |
+| **Take over** | Makes a message you see from a colleague yours. |
+
+**Who an escalation reaches:** the department of the doctor who has the message. If no colleague there
+is working today, or nobody answers within the urgent time (15 minutes), every doctor sees it, so it
+can't get stuck. Untick *Show overdue messages to every doctor* under **Review rules** to keep late
+ones in the department. Emergencies found by the system still go to every doctor at once.
 
 Every step is kept with the doctor, time and reason. Patients never see any of it.
 
@@ -166,7 +175,7 @@ Every step is kept with the doctor, time and reason. Patients never see any of i
 | Priority | Which messages | Time to answer |
 |---|---|---|
 | 🔴 Urgent | High risk, not assessed by the AI, or escalated | 15 minutes, day and night |
-| 🟠 Soon | Refills, medicines, symptoms, medical advice, medium risk | 4 clinic hours |
+| 🟠 Soon | Refills, medicines, symptoms, medical advice, medium risk, messages with a file | 4 clinic hours |
 | 🟢 Routine | Everything else | 8 clinic hours |
 
 Urgent messages come first, then the one with the earliest deadline, so a routine message can't wait
@@ -184,6 +193,7 @@ medical messages always go to a doctor.
 | MongoDB `messages` | Patient messages, AI drafts, final answers, who answered, every review step, and offers with the option the patient chose (or "No, thanks") and the result, all with times |
 | MongoDB `appointments` | Bookings, each with a history of being booked, moved or cancelled |
 | MongoDB `doctors`, `departments`, `patients` | Leave, departments, saved preferences |
+| MongoDB `files` | The files patients sent |
 | MongoDB `settings` | The review rules |
 | `chroma_store` folder | Search index of the clinic information |
 | `checkpoints.sqlite` | Progress of the AI steps, with personal details masked |
@@ -240,7 +250,7 @@ fetch_context + deidentify -> classify and rewrite
 - **The model never acts.** It classifies, extracts and drafts. Code decides.
 - **Always sent to a doctor:** refills, medicine questions, symptoms, medical
   advice, unclear messages, risk above LOW, low confidence in the intent or risk, an
-  unsupported draft, a question the clinic information doesn't answer, or symptom and
+  unsupported draft, a message with a file, a question the clinic information doesn't answer, or symptom and
   medicine words in a message the AI would otherwise answer itself.
 - **Earlier chat:** the last 3 messages from the past day help the AI understand follow-ups
   such as "And on Sundays?". It rewrites them as a full question before searching.
@@ -251,6 +261,9 @@ fetch_context + deidentify -> classify and rewrite
   parking or insurance. Then the model checks the other claims.
 - **Dates:** the model reads which day the patient means, and code works out the week. "Friday" is the
   coming Friday, "next Friday" the one in the next calendar week.
+- **Files:** the AI can't read them, so it never sees a file or its name. A file sent without text goes
+  to the doctor who has the patient's previous message. The type is checked by content, not by name;
+  anything else, and Word files with macros, is refused.
 - **Emergency wording** is matched by fixed rules, so it works even if Ollama is down.
 - **Booking:** the patient must name a doctor or department. If they don't, fixed code asks,
   whatever the model guesses. A short answer such as "Dermatology" or "Dr. Rao please" is read
@@ -259,14 +272,16 @@ fetch_context + deidentify -> classify and rewrite
   else their saved preference, else their usual doctor, else General Medicine. If several fit, the
   preferred or usual doctor comes first, then the one with the fewest waiting messages.
   Doctors on leave today are skipped if someone else can answer.
-- **Who sees it:** the assigned doctor. Urgent, unassigned and overdue messages are shown to everyone.
+- **Who sees it:** the assigned doctor. Escalated messages are shown to the department; emergencies,
+  unassigned and overdue messages to everyone.
 - **Appointment replies** are fixed text, and nothing changes until the patient confirms.
 - **Any failure** sends the message to a doctor.
 
 ## Known limits
 
-- No login: anyone who types a patient ID can read those messages, and anyone can use
+- No login: anyone who types a patient ID can read those messages and open the files, and anyone can use
   the doctor screen, including adding doctors and changing the review rules.
+- Files are not scanned for viruses. Doctors should open them with an up-to-date antivirus.
 - The doctor screen announces new messages, but shows them only after **Refresh**, so your typing
   is never lost. There are no emails or phone alerts.
 - Typing "yes" doesn't book anything: the patient must press the button on the offer.
@@ -283,7 +298,7 @@ fetch_context + deidentify -> classify and rewrite
 | File | Purpose |
 |---|---|
 | `app/config.py`, `app/data.py` | Settings; all schemas |
-| `app/functions.py`, `app/seed.py` | MongoDB messages and patients; demo data |
+| `app/functions.py`, `app/seed.py` | MongoDB messages, files and patients; demo data |
 | `app/clinic.py` | Departments, doctors, clinic hours by season, leave, doctor choice, review queue and actions, appointments |
 | `app/deid.py` | Masks personal details |
 | `app/llm.py` | Ollama calls, classification, review policy, pipeline |

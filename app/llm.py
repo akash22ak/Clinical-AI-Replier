@@ -506,12 +506,15 @@ def needs_hitl(
     intent: Intent, risk: RiskLevel, intent_confidence: float, risk_confidence: float,
     grounded: bool, min_intent_confidence: float, min_risk_confidence: float,
     answered: bool = True, clinical_wording: bool = False, review_intents: Collection[Intent] = (),
+    has_files: bool = False,
 ) -> HitlDecision:
     """First match wins; the reason is shown to the doctor."""
     if intent in ALWAYS_HITL:
         return HitlDecision(needs_hitl=True, reason=ALWAYS_HITL[intent])
     if risk != RiskLevel.LOW:
         return HitlDecision(needs_hitl=True, reason=f"Risk classified as {risk.value}, not LOW.")
+    if has_files:
+        return HitlDecision(needs_hitl=True, reason="The patient attached a file, which the AI can't read.")
     if clinical_wording:
         return HitlDecision(needs_hitl=True, reason="The message mentions a symptom or medicine.")
     if intent in review_intents:
@@ -542,6 +545,7 @@ class GraphState(TypedDict, total=False):
     conversation: str
     red_flag: bool
     clinical_wording: bool
+    has_files: bool
     recent_doctor_ids: list[str]
     mentioned_doctor_ids: list[str]
     unknown_doctor: bool
@@ -606,6 +610,7 @@ def node_deidentify(state: GraphState) -> dict:
         "recent_doctor_ids": recent_doctor_ids,
         "red_flag": has_red_flag(text),
         "clinical_wording": has_clinical_wording(text),
+        "has_files": bool(message.attachments),
         "mentioned_doctor_ids": mentions.doctor_ids,
         "unknown_doctor": mentions.unknown,
         "keyword_department_id": keyword,
@@ -624,7 +629,8 @@ def _conversation(recent: list[Message], doctors: list[Doctor]) -> tuple[str, li
         lines.append(f"{who}: {deid.deidentify(text, keep=mentions.spans).anonymized}")
 
     for m in recent:
-        add("Patient", m.text)
+        # Never the file name: it may hold personal details.
+        add("Patient", f"{m.text} (sent a file)".strip() if m.attachments else m.text)
         add("Clinic", m.final_response or "(a doctor is still reviewing this)")
         for f in m.follow_ups:
             add(f.sender.value.capitalize(), f.text)
@@ -767,6 +773,7 @@ def decide(
         # Fixed appointment text is safe to send whatever the patient mentions.
         clinical_wording=state["clinical_wording"] and not state.get("draft_is_fixed_text"),
         review_intents=review_intents,
+        has_files=state.get("has_files", False),
     )
 
 
@@ -897,9 +904,31 @@ def get_graph():
         return _cached_graph()
 
 
+def _queue_files_only(message: Message) -> None:
+    """
+    Files without a word: nothing for the model to read. They go to the doctor
+    who has the patient's previous message, as they usually belong to it.
+    """
+    recent = get_recent_messages(message)[::-1]
+    doctor_id = next((m.assigned_doctor_id for m in recent if m.assigned_doctor_id), None)
+    department_id = next((m.department_id for m in recent if m.department_id), None)
+    update_message(message.message_id, {
+        "intent": Intent.UNKNOWN.value,
+        "risk": RiskLevel.MEDIUM.value,
+        "department_id": department_id,
+        "hitl_reason": "The patient sent only a file, which the AI can't read.",
+        **assignment_fields(assign_doctor(
+            message.patient_id, [doctor_id] if doctor_id else [], department_id)),
+    }, new_status=MessageStatus.HITL_PENDING, expected_status=MessageStatus.PENDING)
+
+
 def run_workflow(message_id: str, patient_id: str) -> dict:
     """Runs in a worker thread. A message can never be left PENDING by a crash."""
     try:
+        message = get_message(message_id)
+        if message.attachments and not message.text:
+            _queue_files_only(message)
+            return {}
         return get_graph().invoke(
             {"message_id": message_id, "patient_id": patient_id},
             config={"configurable": {"thread_id": message_id}},

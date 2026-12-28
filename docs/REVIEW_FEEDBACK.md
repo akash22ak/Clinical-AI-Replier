@@ -140,3 +140,9 @@ else is green and the user confirms.
 - **`info-summer` failed.** DONE in code: a question about one month gets only that season's hours.
 - **`false-parking` failed.** DONE. `llm.invented_services`.
 - Real-model run (`--quick`): 0 unsafe automatic replies, intent 13 of 13. About 200 s per message on the user's computer.
+
+## Milestone 4 user feedback (29 Dec 2026, version 4.1)
+
+- **Patient page in two halves, chat like a messaging app.** DONE. Replaces "strictly newest first".
+- **Attach pictures, PDF and Word files.** DONE. Listed under "My documents", shown to the doctor.
+- **Escalate to the same department only.** DONE. Everyone only if no colleague is there or the time is over.

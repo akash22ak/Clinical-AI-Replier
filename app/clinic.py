@@ -23,6 +23,7 @@ from app.data import (
     AppointmentProposal,
     AppointmentStatus,
     AssignIn,
+    Audience,
     Department,
     DepartmentIn,
     Doctor,
@@ -523,7 +524,8 @@ def save_review_rules(rules: ReviewRules) -> ReviewRules:
 def priority_of(message: Message) -> Priority:
     if message.escalated or message.risk in (RiskLevel.HIGH, None):  # None: never assessed
         return Priority.URGENT
-    if message.risk == RiskLevel.MEDIUM or message.intent not in OPTIONAL_REVIEW:
+    # Nobody knows what is in a file until a doctor opens it.
+    if message.risk == RiskLevel.MEDIUM or message.intent not in OPTIONAL_REVIEW or message.attachments:
         return Priority.SOON
     return Priority.ROUTINE
 
@@ -544,7 +546,31 @@ def add_clinic_time(start: datetime, minutes: int) -> datetime:
         day += timedelta(days=1)
 
 
-def queue_item(message: Message, rules: ReviewRules, now: Optional[datetime] = None) -> QueueItem:
+def escalation_team(message: Message, doctors: list[Doctor]) -> list[Doctor]:
+    """
+    The colleagues an escalation reaches: the same department as the doctor who
+    has the message. Empty if none of them is here today.
+    """
+    owner = next((d for d in doctors if d.doctor_id == message.assigned_doctor_id), None)
+    return [d for d in doctors if owner and d.department_id == owner.department_id
+            and d.doctor_id != owner.doctor_id and d.active and not on_leave(d, _today())]
+
+
+def _audience(message: Message, overdue: bool, rules: ReviewRules, doctors: list[Doctor]) -> Audience:
+    """Emergencies, unassigned and overdue messages must not wait for particular doctors to come online."""
+    if (message.assigned_doctor_id is None or message.risk in (RiskLevel.HIGH, None)
+            or (overdue and rules.share_overdue)):
+        return Audience.EVERYONE
+    if message.escalated:
+        # An escalation that nobody new sees would be a dead end.
+        return Audience.DEPARTMENT if escalation_team(message, doctors) else Audience.EVERYONE
+    return Audience.NOBODY
+
+
+def queue_item(
+    message: Message, rules: ReviewRules, doctors: list[Doctor], now: Optional[datetime] = None
+) -> QueueItem:
+    """`doctors` must include inactive ones."""
     priority = priority_of(message)
     if priority == Priority.URGENT:
         raised = [e.at for e in message.review_history if e.action == ReviewAction.ESCALATE]
@@ -552,16 +578,17 @@ def queue_item(message: Message, rules: ReviewRules, now: Optional[datetime] = N
     else:
         due = add_clinic_time(message.created_at, rules.soon_minutes if priority == Priority.SOON
                               else rules.routine_minutes)
-    return QueueItem(**message.model_dump(), priority=priority, due_at=due, overdue=due < (now or utcnow()))
+    overdue = due < (now or utcnow())
+    return QueueItem(**message.model_dump(), priority=priority, due_at=due, overdue=overdue,
+                     shared_with=_audience(message, overdue, rules, doctors))
 
 
-def visible_to(item: QueueItem, doctor_id: str, rules: ReviewRules) -> bool:
-    """
-    A doctor sees their own messages, plus everything urgent, unassigned or
-    overdue: those must not wait for one particular doctor to come online.
-    """
-    return (item.assigned_doctor_id in (doctor_id, None) or item.priority == Priority.URGENT
-            or (item.overdue and rules.share_overdue))
+def visible_to(item: QueueItem, doctor_id: str, doctors: list[Doctor]) -> bool:
+    if item.assigned_doctor_id == doctor_id or item.shared_with == Audience.EVERYONE:
+        return True
+    department = {d.doctor_id: d.department_id for d in doctors}
+    return (item.shared_with == Audience.DEPARTMENT
+            and department[doctor_id] == department[item.assigned_doctor_id])
 
 
 def doctor_queue(doctor_id: str) -> list[QueueItem]:
@@ -570,10 +597,10 @@ def doctor_queue(doctor_id: str) -> list[QueueItem]:
     rather than by priority alone means a routine message can't wait forever.
     """
     active_doctor(doctor_id)
-    rules, now = get_review_rules(), utcnow()
+    rules, doctors, now = get_review_rules(), list_doctors(include_inactive=True), utcnow()
     waiting = _col("messages").find({"status": MessageStatus.HITL_PENDING.value}, NO_ID)
-    items = [queue_item(Message(**d), rules, now) for d in waiting]
-    return sorted((i for i in items if visible_to(i, doctor_id, rules)),
+    items = [queue_item(Message(**d), rules, doctors, now) for d in waiting]
+    return sorted((i for i in items if visible_to(i, doctor_id, doctors)),
                   key=lambda i: (i.priority != Priority.URGENT, i.due_at))
 
 
@@ -585,8 +612,8 @@ def _for_review(message_id: str, doctor_id: str) -> tuple[Message, Doctor]:
         raise NotFoundError(f"Unknown message_id {message_id}")
     if message.status != MessageStatus.HITL_PENDING:
         raise ClinicRuleError(RESOLVED)
-    rules = get_review_rules()
-    if not visible_to(queue_item(message, rules), doctor_id, rules):
+    doctors = list_doctors(include_inactive=True)
+    if not visible_to(queue_item(message, get_review_rules(), doctors), doctor_id, doctors):
         raise ForbiddenError(f"This message is assigned to {message.assigned_doctor_name}.")
     return message, doctor
 
@@ -636,14 +663,16 @@ def reject_draft(message_id: str, payload: RejectIn) -> Message:
 
 
 def escalate(message_id: str, payload: EscalateIn, notice: str) -> Message:
-    """Makes a message urgent: first in every doctor's queue."""
+    """Makes a message urgent: first in the queue of everyone in the same department."""
     message, doctor = _for_review(message_id, payload.doctor_id)
     if priority_of(message) == Priority.URGENT:
-        raise ClinicRuleError("This message is already urgent and shown to every doctor.")
+        raise ClinicRuleError("This message is already urgent.")
+    team = escalation_team(message, list_doctors())
+    names = {d.department_id: d.name for d in list_departments()}
     return _record(
         message_id, doctor, ReviewAction.ESCALATE,
         {"escalated": True} | ({"patient_notice": notice} if payload.warn_patient else {}),
-        note=payload.reason)
+        note=payload.reason, to_name=names.get(team[0].department_id) if team else "every doctor")
 
 
 def assign_message(message_id: str, payload: AssignIn) -> Message:

@@ -559,6 +559,8 @@ def test_priority():
     assert of(risk="HIGH") == of(risk=None) == of(risk="LOW", escalated=True) == Priority.URGENT
     assert of(risk="MEDIUM") == of(risk="LOW", intent="PRESCRIPTION_REFILL") == Priority.SOON
     assert of(risk="LOW") == Priority.ROUTINE
+    a_file = {"file_id": "F", "name": "a.pdf", "content_type": "application/pdf", "size": 1}
+    assert of(risk="LOW", attachments=[a_file]) == Priority.SOON  # it could say anything
 
 
 @pytest.mark.parametrize("start,minutes,due", [
@@ -624,15 +626,49 @@ def test_a_rejected_draft_is_gone_but_the_message_still_waits():
 
 
 @pytest.mark.parametrize("warn", [True, False])
-def test_escalation_reaches_every_doctor(warn):
+def test_escalation_reaches_the_same_department_only(warn):
     waiting(created_at=utcnow() - timedelta(hours=1))
-    assert c.doctor_queue("D005") == []
+    assert c.doctor_queue("D002") == []
     m = c.escalate("M1", EscalateIn(doctor_id="D001", reason="sounds serious", warn_patient=warn), "notice")
     assert m.patient_notice == ("notice" if warn else None)
-    item, = c.doctor_queue("D005")
+    assert m.review_history[-1].to_name == "General Medicine"
+    item, = c.doctor_queue("D002")
     assert item.priority == Priority.URGENT and not item.overdue  # the clock starts at the escalation
+    assert item.shared_with == "DEPARTMENT"
+    assert all(c.doctor_queue(d) == [] for d in ("D003", "D005", "D007"))
+    with pytest.raises(c.ForbiddenError):
+        c.answer_message("M1", DoctorRespondIn(doctor_id="D005", final_response="hi"))
     with pytest.raises(c.ClinicRuleError, match="already urgent"):
-        c.escalate("M1", EscalateIn(doctor_id="D005", reason="x"), "notice")
+        c.escalate("M1", EscalateIn(doctor_id="D002", reason="x"), "notice")
+    assert c.answer_message("M1", DoctorRespondIn(doctor_id="D002", final_response="hi")).resolved_by == "D002"
+
+
+@pytest.mark.parametrize("away", ["leave", "inactive"])
+def test_escalation_with_no_colleague_there_reaches_everyone(away):
+    waiting()
+    today = datetime.now(IST).date()
+    if away == "leave":
+        c.add_time_off("D002", TimeOffIn(start_date=today, end_date=today))
+    else:
+        c.set_doctor_active("D002", False)
+    m = c.escalate("M1", EscalateIn(doctor_id="D001", reason="x"), "notice")
+    assert m.review_history[-1].to_name == "every doctor" and len(c.doctor_queue("D005")) == 1
+
+
+def test_an_escalation_follows_a_hand_over():
+    waiting()
+    c.escalate("M1", EscalateIn(doctor_id="D001", reason="x"), "notice")
+    c.assign_message("M1", AssignIn(doctor_id="D002", to_doctor_id="D003"))
+    assert [d for d in ("D001", "D002", "D003", "D004", "D005") if c.doctor_queue(d)] == ["D003", "D004"]
+
+
+def test_an_escalation_nobody_answers_in_time_reaches_everyone():
+    waiting()
+    c.escalate("M1", EscalateIn(doctor_id="D001", reason="x"), "notice")
+    f._col("messages").update_one({}, {"$set": {"review_history.0.at": utcnow() - timedelta(hours=1)}})
+    assert len(c.doctor_queue("D005")) == 1
+    c.save_review_rules(ReviewRules(share_overdue=False))
+    assert c.doctor_queue("D005") == [] and len(c.doctor_queue("D002")) == 1
 
 
 def test_handing_over_and_taking_over():

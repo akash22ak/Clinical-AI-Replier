@@ -46,7 +46,7 @@ app/
   __init__.py
   config.py          # pydantic-settings; all env vars
   data.py            # ALL schemas/enums
-  functions.py       # Mongo clients (sync+async), indexes, patients, messages, doctor queue
+  functions.py       # Mongo clients (sync+async), indexes, patients, files, messages
   clinic.py          # departments, doctors, clinic hours, leave, doctor routing, review queue + actions, appointments, upgrade from M1
   seed.py            # demo data: python -m app.seed
   deid.py            # Presidio wrapper
@@ -130,7 +130,8 @@ deidentify   ┘                                    └─> rag_retrieve ──�
 Evaluated in this order; first match wins; `reason` is shown to the doctor:
 1. intent is refill, medication question, symptom, medical advice or unknown → HITL always
 2. `risk != LOW`
-3. symptom or medicine words, if the reply is written by the LLM (not fixed appointment text);
+3. the patient attached a file (the model can't read it);
+   then symptom or medicine words, if the reply is written by the LLM (not fixed appointment text);
    then the clinic's own `ReviewRules.review_intents`
 4. `intent_confidence < INTENT_HITL_MIN_CONFIDENCE` (0.6) or `risk_confidence <
    RISK_HITL_MIN_CONFIDENCE` (0.7)
@@ -151,7 +152,8 @@ shows the patient a fixed notice immediately, even if the LLM is down.
   `rag/documents/` (a test checks this). Tests must pass in both seasons.
 - Queue order: named doctor, needed department (keyword match, else checked LLM value), saved
   preference, usual doctor, default department. Queue assignment then skips doctors on leave and balances load.
-- `visible_to`: the assigned doctor; urgent, unassigned and overdue messages go to everyone.
+- `visible_to`: the assigned doctor. `Audience`: an escalation goes to the assigned doctor's **department** (user
+  decision), or to everyone if no colleague is there today; emergencies, unassigned and overdue messages to everyone.
 
 ## Review: queue and actions (Milestone 4, `clinic.py`)
 - Priority (`priority_of`) and deadline (`queue_item`) are worked out when read, never stored, so changed
@@ -160,6 +162,9 @@ shows the patient a fixed notice immediately, even if the LLM is down.
   HITL_PENDING, with its `ReviewEvent`). Reject keeps the message in the queue, so nobody is left unanswered.
 - `ReviewRules` (Mongo `settings`, "Review rules" tab) can only make review stricter. Confidence limits
   stay in `.env`: one place only.
+- **Files** (`functions.py`, Mongo `files`): sent as base64 inside `POST /messages` (no python-multipart), recognised by
+  content (`_file_type`), at most 5 of 10 MB. Always reviewed by a doctor; `_queue_files_only` skips the LLM if there is
+  no text. Never give the LLM a file name. Validate in `read_files`, not in Pydantic: a 422 echoes its input.
 - `review_history` holds private notes: never add it to `MessagePatientView`.
 - Leave never cancels bookings; conflicts are flagged for a person.
 
@@ -203,7 +208,10 @@ shows the patient a fixed notice immediately, even if the LLM is down.
 10. **Patient API must never leak internals.** `GET /messages/{id}` uses
     `response_model=list[MessagePatientView]` (no intent/risk/
     clinical_reasoning/citations/validation).
-11. **Streamlit:** the patient chat is one list, strictly newest first (user decision). Never `time.sleep()` + `st.rerun()` to poll. Use
+11. **Streamlit:** the patient page has details and documents left, the chat right: oldest on top,
+    message box below, patient bubbles right (user decision, replaces "newest first"). Chat messages must sit directly
+    in the fixed-height container, or it stops scrolling to the end. A callback of a button inside a fragment reruns only
+    the fragment: don't change widget keys used outside it there. Never `time.sleep()` + `st.rerun()` to poll. Use
     `@st.fragment(run_every="5s")`. Doctor UI: wrap submit in try/except,
     handle HTTP 409 (already resolved) with a warning + queue refresh, and show
     ONE queue item at a time (single-item triage), not N widgets. Answered messages

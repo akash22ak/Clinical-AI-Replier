@@ -22,7 +22,7 @@ if defined BUSY (
 )
 
 start "Clinic backend" cmd /k %PY% -m uvicorn app.api:app --port 8000
-start "Patient screen" cmd /k %PY% -m streamlit run streamlit_patient.py --server.port 8501
+start "Patient screen" cmd /k %PY% -m streamlit run streamlit_patient.py --server.port 8501 --server.maxUploadSize 10
 start "Doctor screen" cmd /k %PY% -m streamlit run streamlit_doctor.py --server.port 8502
 
 echo Patient screen: http://localhost:8501

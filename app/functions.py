@@ -6,7 +6,11 @@ Two clients on purpose: the sync one serves the LangGraph pipeline (which runs
 in a worker thread); the async one (helpers prefixed `a`) serves FastAPI routes
 so a slow query never blocks the event loop.
 """
+import base64
+import io
+import re
 import uuid
+import zipfile
 from datetime import timedelta
 from functools import lru_cache
 from typing import Any, Optional
@@ -15,7 +19,19 @@ from pymongo import AsyncMongoClient, MongoClient
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
 from app.config import get_settings
-from app.data import AppointmentStatus, Message, MessageStatus, Patient, ReviewEvent, utcnow
+from app.data import (
+    MAX_FILE_MB,
+    MAX_FILES,
+    AppointmentStatus,
+    Attachment,
+    FileIn,
+    Message,
+    MessageStatus,
+    Patient,
+    ReviewEvent,
+    StoredFile,
+    utcnow,
+)
 
 NO_ID = {"_id": 0}
 
@@ -52,6 +68,10 @@ def new_time_off_id() -> str:
     return f"L{uuid.uuid4().hex[:8].upper()}"
 
 
+def new_file_id() -> str:
+    return f"F{uuid.uuid4().hex.upper()}"
+
+
 def ensure_indexes() -> None:
     """Idempotent. Also upgrades a database created by the first version."""
     _col("patients").create_index("patient_id", unique=True)
@@ -83,6 +103,9 @@ def ensure_indexes() -> None:
             "The database has two bookings for the same slot (the old seed script "
             "created these). Reset the demo data with: python -m app.seed --reset"
         ) from exc
+
+    _col("files").create_index("file_id", unique=True)
+    _col("files").create_index([("patient_id", 1), ("at", -1)])
 
     messages = _col("messages")
     messages.create_index("message_id", unique=True)
@@ -125,6 +148,82 @@ def set_patient_preference(
     _col("patients").update_one({"patient_id": patient_id}, {"$set": {
         "preferred_doctor_id": doctor_id, "preferred_department_id": department_id,
     }})
+
+
+# --- Files a patient sent ----------------------------------------------------
+
+class FileError(ValueError):
+    """The patient can fix this: the text is shown to them."""
+
+
+# Reserved on Windows, Markdown that could turn a name into a link, and marks that
+# reverse text (they can make "gpj.exe" read as "exe.jpg").
+_UNSAFE_NAME = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*\[\]`~$\u202a-\u202e\u2066-\u2069]')
+
+
+def _file_type(data: bytes) -> Optional[tuple[str, tuple[str, ...]]]:
+    """Content type and usual endings, from the content: a name can say anything."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", (".png",)
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", (".jpg", ".jpeg")
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", (".webp",)
+    if data.startswith(b"%PDF-"):
+        return "application/pdf", (".pdf",)
+    # Old Office files share one container; this stream is only in Word documents.
+    if data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")) and "WordDocument".encode("utf-16-le") in data:
+        return "application/msword", (".doc",)
+    if data.startswith(b"PK"):
+        try:
+            names = zipfile.ZipFile(io.BytesIO(data)).namelist()
+        except (zipfile.BadZipFile, ValueError, NotImplementedError):
+            return None
+        if "word/document.xml" in names and not any(n.endswith("vbaProject.bin") for n in names):  # no macros
+            return "application/vnd.openxmlformats-officedocument.wordprocessingml.document", (".docx",)
+    return None
+
+
+def read_files(files: list[FileIn], patient_id: str, message_id: str) -> list[StoredFile]:
+    if len(files) > MAX_FILES:
+        raise FileError(f"Please attach at most {MAX_FILES} files to one message.")
+    stored = []
+    for f in files:
+        name = _UNSAFE_NAME.sub("_", f.name).strip(" .")[-100:] or "file"
+        try:
+            data = base64.b64decode(f.data, validate=True)
+        except ValueError:
+            raise FileError(f"{name} did not arrive complete. Please try again.") from None
+        if len(data) > MAX_FILE_MB * 1024 * 1024:
+            raise FileError(f"{name} is larger than {MAX_FILE_MB} MB.")
+        found = _file_type(data)
+        if found is None:
+            raise FileError(f"{name} can't be used. Please send a JPG, PNG or WEBP picture, a PDF or a Word document.")
+        content_type, endings = found
+        if not name.lower().endswith(endings):
+            name += endings[0]
+        stored.append(StoredFile(file_id=new_file_id(), name=name, content_type=content_type, size=len(data),
+                                 patient_id=patient_id, message_id=message_id, data=data))
+    return stored
+
+
+def save_files(files: list[FileIn], patient_id: str, message_id: str) -> list[Attachment]:
+    """All or nothing: every file is checked before the first one is saved."""
+    stored = read_files(files, patient_id, message_id)
+    for f in stored:
+        _col("files").insert_one(f.model_dump())
+    return [Attachment(**f.model_dump()) for f in stored]
+
+
+def get_file(file_id: str) -> Optional[StoredFile]:
+    doc = _col("files").find_one({"file_id": file_id}, NO_ID)
+    return StoredFile(**doc) if doc else None
+
+
+def list_patient_files(patient_id: str) -> list[Attachment]:
+    """Newest first, without the contents."""
+    docs = _col("files").find({"patient_id": patient_id}, {"_id": 0, "data": 0}).sort("at", -1)
+    return [Attachment(**d) for d in docs]
 
 
 # --- Messages ----------------------------------------------------------------

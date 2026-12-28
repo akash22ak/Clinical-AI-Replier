@@ -11,12 +11,13 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from app import clinic
 from app.config import get_settings
 from app.data import (
     AssignIn,
+    Attachment,
     Department,
     DepartmentIn,
     Doctor,
@@ -33,9 +34,11 @@ from app.data import (
     QueueItem,
     RejectIn,
     ReviewRules,
+    StoredFile,
     TimeOffIn,
 )
 from app.functions import (
+    FileError,
     aget_answered_messages,
     aget_messages_for_patient,
     aget_patient,
@@ -43,7 +46,10 @@ from app.functions import (
     ensure_indexes,
     get_async_client,
     get_client,
+    get_file,
+    list_patient_files,
     new_message_id,
+    save_files,
     set_patient_preference,
 )
 from app.llm import emergency_notice, has_red_flag, run_workflow
@@ -80,6 +86,11 @@ async def _forbidden(_: Request, exc: clinic.ForbiddenError) -> JSONResponse:
     return JSONResponse({"detail": str(exc)}, status_code=403)
 
 
+@app.exception_handler(FileError)
+async def _bad_file(_: Request, exc: FileError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=422)
+
+
 def _check_dependencies() -> dict[str, str]:
     from app.rag.retriever import index_problem
 
@@ -110,7 +121,7 @@ async def health() -> dict:
     checks = await run_in_threadpool(_check_dependencies)
     ok = all(value == "ok" for value in checks.values())
     # The version shows at a glance whether an old backend is still running.
-    return {"status": "ok" if ok else "degraded", "version": "milestone 4", "checks": checks}
+    return {"status": "ok" if ok else "degraded", "version": "milestone 4.1", "checks": checks}
 
 
 async def _require_patient(patient_id: str) -> None:
@@ -121,10 +132,12 @@ async def _require_patient(patient_id: str) -> None:
 @app.post("/messages")
 async def post_message(payload: MessageIn, background_tasks: BackgroundTasks) -> MessagePatientView:
     await _require_patient(payload.patient_id)
+    message_id = new_message_id()
     message = Message(
-        message_id=new_message_id(),
+        message_id=message_id,
         patient_id=payload.patient_id,
         text=payload.text,
+        attachments=await run_in_threadpool(save_files, payload.files, payload.patient_id, message_id),
         # Shown at once: a local model can take a while, an emergency can't wait.
         patient_notice=emergency_notice() if has_red_flag(payload.text) else None,
     )
@@ -150,11 +163,31 @@ async def reply_to_proposal(message_id: str, payload: ProposalReplyIn) -> Messag
     return MessagePatientView.from_message(message)
 
 
+def _download(file: StoredFile) -> Response:
+    # Never opened by the browser itself: a file from outside must not run as a page of ours.
+    return Response(file.data, media_type=file.content_type, headers={
+        "Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/patients/{patient_id}/files")
+async def patient_files(patient_id: str) -> list[Attachment]:
+    await _require_patient(patient_id)
+    return await run_in_threadpool(list_patient_files, patient_id)
+
+
+@app.get("/patients/{patient_id}/files/{file_id}")
+async def patient_file(patient_id: str, file_id: str) -> Response:
+    file = await run_in_threadpool(get_file, file_id)
+    if file is None or file.patient_id != patient_id:
+        raise HTTPException(404, "Unknown file")
+    return _download(file)
+
+
 # --- Review: the queue and what a doctor can do with a message ----------------
 
 @app.get("/doctor/queue")
 async def doctor_queue(doctor_id: str) -> list[QueueItem]:
-    """This doctor's messages, plus urgent, unassigned and overdue ones from anyone."""
+    """This doctor's messages, plus those shared with their department or with everyone."""
     return await run_in_threadpool(clinic.doctor_queue, doctor_id)
 
 
@@ -163,6 +196,15 @@ async def doctor_answered(doctor_id: str) -> list[Message]:
     """The latest messages this doctor answered."""
     await run_in_threadpool(clinic.active_doctor, doctor_id)
     return await aget_answered_messages(doctor_id)
+
+
+@app.get("/doctor/files/{file_id}")
+async def doctor_file(file_id: str, doctor_id: str) -> Response:
+    await run_in_threadpool(clinic.active_doctor, doctor_id)
+    file = await run_in_threadpool(get_file, file_id)
+    if file is None:
+        raise HTTPException(404, "Unknown file")
+    return _download(file)
 
 
 @app.post("/doctor/respond/{message_id}")

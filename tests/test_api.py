@@ -1,3 +1,4 @@
+import base64
 from datetime import timedelta
 
 import pytest
@@ -218,7 +219,7 @@ def test_patient_screen_books_the_chosen_option(screens, db):
 def test_patient_screen_declines(screens, db):
     at = open_offer()
     button(at, "No, thanks").click().run()
-    assert shown(at) == ["No changes were made.", "No, thanks", "book"]  # newest first
+    assert shown(at) == ["book", "No, thanks", "No changes were made."]  # latest at the bottom
     assert db["appointments"].count_documents({}) == 0
 
 
@@ -237,7 +238,9 @@ def test_patient_screen_shows_the_question_with_its_choices(screens):
     at = AppTest.from_file("streamlit_patient.py", default_timeout=30).run()
     assert [b.label for b in at.button].count("Dermatology") == 1  # only for the latest question
     button(at, "Dermatology").click().run()
-    assert not at.exception and shown(at)[0] == "Dermatology"      # sent word for word
+    assert not at.exception and shown(at)[-1] == "Dermatology"     # sent word for word
+    # Regression: this emptied the upload box late, and the next file picked was lost.
+    assert "sent" not in at.session_state
     assert "Dermatology" not in [b.label for b in at.button]
 
 
@@ -318,7 +321,8 @@ def test_reject_escalate_and_assign_routes(client):
     assert post("assign", to_doctor_id="D001").status_code == 409
     assert "112" in post("escalate", reason="private remark").json()["patient_notice"]
     assert post("assign", to_doctor_id="D002", note="private remark").json()["assigned_doctor_id"] == "D002"
-    item, = client.get("/doctor/queue", params={"doctor_id": "D005"}).json()
+    assert client.get("/doctor/queue", params={"doctor_id": "D005"}).json() == []  # another department
+    item, = client.get("/doctor/queue", params={"doctor_id": "D001"}).json()
     assert (item["priority"], item["overdue"], len(item["review_history"])) == ("URGENT", False, 3)
     seen = client.get("/messages/P001")
     assert "private remark" not in seen.text and "Wrong information" not in seen.text and "secret" not in seen.text
@@ -336,35 +340,111 @@ def ago(minutes):
     return utcnow() - timedelta(minutes=minutes)
 
 
-def test_patient_screen_is_newest_first(screens):
+def test_patient_screen_reads_from_top_to_bottom(screens):
     """The user's example: an appointment, then Dermatology, then No, thanks."""
     def said(mid, text, reply, minutes, **fields):
         functions.insert_message(Message(
             message_id=mid, patient_id="P001", text=text, final_response=reply, created_at=ago(minutes),
             status=MessageStatus.AUTO_SENT, status_history=[{"status": "AUTO_SENT", "at": ago(minutes - 0.5)}], **fields))
 
-    said("M1", "I want an appointment", "Which department?", 30)
     said("M2", "Dermatology", "These times are open", 20, follow_ups=[
         {"sender": "PATIENT", "text": "No, thanks", "at": ago(10)}, {"sender": "CLINIC", "text": "No changes were made.", "at": ago(10)}])
+    said("M1", "I want an appointment", "Which department?", 30)
     at = AppTest.from_file("streamlit_patient.py", default_timeout=30).run()
     assert not at.exception
-    assert shown(at) == ["No changes were made.", "No, thanks", "Dermatology", "I want an appointment"]
-    everything = [e.value for e in at.main if e.type in ("text", "markdown")] or [
-        e.value for e in [*at.text, *at.markdown]]
-    assert "Which department?" in everything and "These times are open" in everything
+    # The latest message is the last one. The patient's own are "user" bubbles, shown on the right.
+    assert [(b.name, [e.value for e in [*b.text, *b.markdown]]) for b in at.chat_message] == [
+        ("user", ["I want an appointment"]), ("assistant", ["Which department?"]),
+        ("user", ["Dermatology"]), ("assistant", ["These times are open"]),
+        ("user", ["No, thanks"]), ("assistant", ["No changes were made."])]
     assert "In reply to:" not in [c.value for c in at.caption]
 
 
-def test_patient_screen_a_late_answer_comes_on_top_with_its_question(screens):
+def test_patient_screen_a_late_answer_comes_last_with_its_question(screens):
     functions.insert_message(Message(
         message_id="M1", patient_id="P001", text="Can you renew my Lipitor?", final_response="Renewed", created_at=ago(60),
+        assigned_doctor_name="Dr. X",
         status=MessageStatus.HITL_RESOLVED, status_history=[{"status": "HITL_RESOLVED", "at": ago(1)}]))
     functions.insert_message(Message(message_id="M2", patient_id="P001", text="hello?", created_at=ago(30),
                                      patient_notice="Call 112"))
     at = AppTest.from_file("streamlit_patient.py", default_timeout=30).run()
-    assert not at.exception and "In reply to:" in [c.value for c in at.caption]
-    assert shown(at) == ["Can you renew my Lipitor?", "hello?", "Can you renew my Lipitor?"]
-    assert [e.value for e in at.error] == ["Call 112"]  # on top while nobody has answered
+    assert not at.exception and shown(at) == ["Can you renew my Lipitor?", "hello?", "“Can you renew my Lipitor?”"]
+    captions = [c.value for c in at.chat_message[-1].caption]
+    assert captions[:2] == ["**Dr. X**", "In reply to:"]
+    assert "Processing" in at.chat_message[1].caption[0].value
+    assert [e.value for e in at.error] == ["Call 112"]  # in sight while nobody has answered
+
+
+def test_patient_screen_sends_from_the_message_box(screens, monkeypatch):
+    at = AppTest.from_file("streamlit_patient.py", default_timeout=30).run()
+    at.chat_input[0].set_value("  hello  ").run()
+    assert not at.exception and shown(at) == ["hello"]
+    monkeypatch.setattr(requests, "request", lambda *a, **k: (_ for _ in ()).throw(requests.ConnectionError()))
+    at.chat_input[0].set_value("a long text").run()
+    assert not at.exception and any("Not sent" in e.value for e in at.error)
+    assert "a long text" in shown(at)  # not lost
+
+
+# --- files ---
+
+PDF, PNG = b"%PDF-1.7 blood", base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+
+
+def send_files(client, *files, text="", patient="P001"):
+    return client.post("/messages", json={"patient_id": patient, "text": text, "files": [
+        {"name": n, "data": base64.b64encode(d).decode()} for n, d in files]})
+
+
+def test_files_in_a_message(client):
+    r = send_files(client, ("blood.pdf", PDF), ("rash.png", PNG), text="please look")
+    assert r.status_code == 200
+    sent = r.json()["attachments"]
+    assert [a["name"] for a in sent] == ["blood.pdf", "rash.png"] and "data" not in sent[0]
+    assert client.get("/patients/P001/files").json() == sent[::-1] or len(client.get("/patients/P001/files").json()) == 2
+    got = client.get(f"/patients/P001/files/{sent[0]['file_id']}")
+    assert got.content == PDF and got.headers["content-type"] == "application/pdf"
+    assert got.headers["content-disposition"] == "attachment" and got.headers["x-content-type-options"] == "nosniff"
+    # Not with another patient's id; doctors can open it.
+    assert client.get(f"/patients/P002/files/{sent[0]['file_id']}").status_code == 404
+    assert client.get("/patients/P002/files").json() == [] and client.get("/patients/NOPE/files").status_code == 404
+    doctor = lambda i, d: client.get(f"/doctor/files/{i}", params={"doctor_id": d})
+    assert doctor(sent[1]["file_id"], "D001").content == PNG
+    assert doctor("F0", "D001").status_code == doctor(sent[1]["file_id"], "D999").status_code == 404
+
+
+def test_a_refused_file_sends_nothing(client):
+    r = send_files(client, ("a.pdf", PDF), ("virus.pdf", b"MZ"), text="look")
+    assert r.status_code == 422 and "virus.pdf can't be used" in r.json()["detail"]
+    assert client.get("/messages/P001").json() == [] and client.get("/patients/P001/files").json() == []
+    assert send_files(client).status_code == 422                       # neither text nor file
+    assert send_files(client, ("a.pdf", PDF)).json()["text"] == ""     # a file alone is fine
+    assert send_files(client, ("a.pdf", PDF), patient="NOPE").status_code == 404
+
+
+def downloads(at):
+    return [d.proto.label for d in at.get("download_button")]
+
+
+def test_patient_screen_shows_files_in_the_chat_and_under_documents(screens, client):
+    send_files(client, ("blood_test.pdf", PDF), ("rash.png", PNG))
+    at = AppTest.from_file("streamlit_patient.py", default_timeout=30).run()
+    assert not at.exception and [t.label for t in at.tabs] == ["👤 My details", "📎 My documents"]
+    assert sorted(downloads(at)) == ["📎 blood_test.pdf"] * 2 + ["📎 rash.png"] * 2
+
+
+@pytest.mark.parametrize("picture", [PNG, PNG[:30]])  # the second one is damaged
+def test_doctor_screen_shows_files_in_the_queue_and_when_answered(screens, client, picture):
+    mid = send_files(client, ("rash.png", picture), ("blood.pdf", PDF)).json()["message_id"]
+    functions.update_message(mid, {"risk": "MEDIUM", "assigned_doctor_id": "D001"}, new_status=MessageStatus.HITL_PENDING)
+    at = AppTest.from_file("streamlit_doctor.py", default_timeout=30).run()
+    assert not at.exception and "(no text, only a file)" in shown(at)
+    assert downloads(at) == ["📎 rash.png", "📎 blood.pdf"]
+    at.text_area[0].set_value("Looks fine").run()
+    button(at, "Send answer").click().run()
+    assert not at.exception
+    at = AppTest.from_file("streamlit_doctor.py", default_timeout=30).run()
+    assert not at.exception and downloads(at) == ["📎 rash.png", "📎 blood.pdf"]
 
 
 def queue_action(label, submit, fill=lambda at: None):
@@ -392,7 +472,7 @@ def test_doctor_screen_rejects_a_draft_and_answers(screens):
 
 
 def test_doctor_screen_escalates(screens):
-    waiting(risk="LOW", intent="GENERAL_QUERY")
+    waiting(risk="LOW", intent="GENERAL_QUERY", assigned_doctor_id="D001")
     at = queue_action("Escalate", "Make it urgent")
     assert "say why" in at.error[0].value and not functions.get_message("M1").escalated
     fill = lambda at: next(t for t in at.text_input if t.label == "Why is it urgent?").set_value("sounds serious")
@@ -400,6 +480,11 @@ def test_doctor_screen_escalates(screens):
     assert functions.get_message("M1").escalated
     at = AppTest.from_file("streamlit_doctor.py", default_timeout=30).run()
     assert any("🔴 Urgent" in m.value for m in at.markdown) and button(at, "Escalate").disabled
+    assert any("escalated this to General Medicine: sounds serious" in t for t in shown(at))
+    at.selectbox(key="doctor_id").set_value("D002").run()
+    assert any("escalated to your department" in i.value for i in at.info)
+    at.selectbox(key="doctor_id").set_value("D003").run()
+    assert any("No messages waiting" in i.value for i in at.info)
 
 
 def test_doctor_screen_hands_over_and_takes_over(screens):

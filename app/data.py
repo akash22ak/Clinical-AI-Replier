@@ -219,7 +219,7 @@ class ReviewEvent(BaseModel):
     action: ReviewAction
     by_name: str  # a doctor, or "The system"
     by: Optional[str] = None  # doctor_id
-    to_name: Optional[str] = None  # ASSIGN
+    to_name: Optional[str] = None  # ASSIGN: the doctor; ESCALATE: the department
     note: str = ""
     draft: Optional[str] = None  # REJECT: the draft that was thrown away
     at: datetime = Field(default_factory=utcnow)
@@ -230,10 +230,29 @@ class ValidationResult(BaseModel):
     unsupported_claims: list[str] = Field(default_factory=list)
 
 
+MAX_FILES, MAX_FILE_MB = 5, 10  # per message; a MongoDB document holds at most 16 MB
+
+
+class Attachment(BaseModel):
+    """A file the patient sent. Its content is in the `files` collection."""
+    file_id: str
+    name: str
+    content_type: str
+    size: int
+    at: datetime = Field(default_factory=utcnow)
+
+
+class StoredFile(Attachment):
+    patient_id: str
+    message_id: str
+    data: bytes
+
+
 class Message(BaseModel):
     message_id: str
     patient_id: str
-    text: str
+    text: str  # empty if the patient sent only files
+    attachments: list[Attachment] = Field(default_factory=list)
 
     intent: Optional[Intent] = None
     intent_confidence: Optional[float] = None
@@ -273,11 +292,19 @@ class Message(BaseModel):
     updated_at: datetime = Field(default_factory=utcnow)
 
 
+class Audience(StrEnum):
+    """Who sees a waiting message besides its own doctor."""
+    NOBODY = "NOBODY"
+    DEPARTMENT = "DEPARTMENT"
+    EVERYONE = "EVERYONE"
+
+
 class QueueItem(Message):
     """A waiting message with its place in the queue, worked out when it is read."""
     priority: Priority
     due_at: datetime
     overdue: bool
+    shared_with: Audience
 
 
 # --- Review rules ------------------------------------------------------------
@@ -311,9 +338,22 @@ NonBlankText = Annotated[
 ]
 
 
+class FileIn(BaseModel):
+    """Checked in functions.read_files: an error made here would send the whole file back."""
+    name: str
+    data: str  # base64
+
+
 class MessageIn(BaseModel):
     patient_id: str
-    text: NonBlankText
+    text: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
+    files: list[FileIn] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _not_empty(self) -> "MessageIn":
+        if not self.text and not self.files:
+            raise ValueError("write a message or attach a file")
+        return self
 
 
 class DoctorRespondIn(BaseModel):
@@ -394,6 +434,7 @@ class MessagePatientView(BaseModel):
     message_id: str
     patient_id: str
     text: str
+    attachments: list[Attachment] = Field(default_factory=list)
     status: MessageStatus
     assigned_doctor_name: Optional[str] = None
     final_response: Optional[str] = None

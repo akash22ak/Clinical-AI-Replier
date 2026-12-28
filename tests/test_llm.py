@@ -39,6 +39,7 @@ def test_other_reasons():
     assert "grounded" in decide(grounded=False).reason
     assert "Intent confidence 0.55" in decide(intent_conf=0.55).reason
     assert "symptom or medicine" in decide(clinical_wording=True).reason
+    assert "attached a file" in decide(has_files=True).reason
     assert "doesn't answer" in decide(answered=False).reason
     assert decide(intent=Intent.GENERAL_QUERY, answered=False).needs_hitl is False  # "Thank you!"
     assert decide(conf=0.7).needs_hitl is False  # at the threshold is not below it
@@ -171,7 +172,8 @@ def run(monkeypatch, tmp_path):
         monkeypatch.setattr(generator, "invoke_structured", fake)
         monkeypatch.setattr(rag_pipeline, "invoke_structured", fake)
         mid = functions.new_message_id()
-        functions.insert_message(Message(message_id=mid, patient_id="P001", text=text))
+        functions.insert_message(Message(
+            message_id=mid, patient_id="P001", text=text, attachments=answers.get("attachments", [])))
         try:
             llm.run_workflow(mid, "P001")
         except Exception:
@@ -517,3 +519,35 @@ def test_review_rules_and_the_right_week_apply_to_real_messages(run):
     assert m.appointment_request.date == friday.isoformat()
     assert m.status == MessageStatus.HITL_PENDING and "review rules" in m.hitl_reason
     assert run(result("CLINIC_INFORMATION")).status == MessageStatus.AUTO_SENT
+
+
+A_FILE = {"file_id": "F1", "name": "John Doe scan.pdf", "content_type": "application/pdf", "size": 5}
+
+
+def test_a_message_with_a_file_always_goes_to_a_doctor(run):
+    m = run(result("CLINIC_INFORMATION"), attachments=[A_FILE])
+    assert m.status == MessageStatus.HITL_PENDING and "attached a file" in m.hitl_reason
+    assert m.draft_response == "We open at 9." and m.final_response is None
+    m = run(result("SCHEDULING"), text="dr rao please", replies=request("BOOK"), attachments=[A_FILE])
+    assert m.status == MessageStatus.HITL_PENDING and m.proposal
+
+
+def test_a_file_alone_goes_to_the_doctor_who_has_the_conversation(run):
+    before = run(result("PRESCRIPTION_REFILL", department="dermatology"), text="renew my cream")
+    run.prompts.clear()
+    m = run(boom, text="", attachments=[A_FILE])
+    assert run.prompts == [] and m.status == MessageStatus.HITL_PENDING and "only a file" in m.hitl_reason
+    assert m.assigned_doctor_id == before.assigned_doctor_id and m.department_id == "dermatology"
+    assert clinic.priority_of(m) == "SOON" and m.draft_response is None
+
+
+def test_a_file_alone_from_a_new_patient_still_reaches_a_doctor(run):
+    m = run(boom, text="", attachments=[A_FILE])
+    assert m.status == MessageStatus.HITL_PENDING and m.assigned_doctor_id
+
+
+def test_the_model_hears_about_an_earlier_file_but_not_its_name(run):
+    run(boom, text="", attachments=[A_FILE])
+    run(result("CLINIC_INFORMATION"), text="are you open on Sunday?")
+    everything = " ".join(h for _, _, h in run.prompts)
+    assert "(sent a file)" in everything and "scan" not in everything

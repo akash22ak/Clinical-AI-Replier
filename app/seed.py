@@ -63,7 +63,7 @@ PATIENTS = [
 
 def seed(reset: bool = False) -> None:
     if reset:
-        for name in ("patients", "appointments", "messages", "departments", "doctors", "settings"):
+        for name in ("patients", "appointments", "messages", "departments", "doctors", "settings", "files"):
             _col(name).drop()
     ensure_indexes()
     for d in DEPARTMENTS:
