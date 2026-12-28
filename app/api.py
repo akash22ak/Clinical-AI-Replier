@@ -19,7 +19,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 
-from app import auth, clinic, ehr
+from app import auth, clinic, ehr, notifications
 from app.config import get_settings
 from app.data import (
     Account,
@@ -44,16 +44,20 @@ from app.data import (
     MessageIn,
     MessagePatientView,
     NewPassword,
+    Notification,
     PasswordIn,
     PatientIn,
     PatientStaffView,
     PreferenceIn,
+    Profile,
+    ProfileIn,
     ProposalReplyIn,
     QueueItem,
     RegisterIn,
     RejectIn,
     ReviewRules,
     Role,
+    SeenIn,
     Session,
     SystemStatus,
     TimeOffIn,
@@ -168,7 +172,7 @@ ACTIVITY = {
     "remove_time_off": "removed leave", "create_patient": "added a patient",
     "link_health_record": "linked a health record", "create_login": "created a login",
     "reset_login": "reset a password", "switch_login": "switched a login on or off",
-    "new_password": "changed the password", "sign_out": "signed out",
+    "new_password": "changed the password", "save_profile": "changed the profile", "sign_out": "signed out",
 }
 
 
@@ -267,7 +271,7 @@ async def health() -> dict:
     checks = await run_in_threadpool(_check_dependencies)
     ok = all(value == "ok" for value in checks.values())
     # The version shows at a glance whether an old backend is still running.
-    return {"status": "ok" if ok else "degraded", "version": "milestone 5", "checks": checks}
+    return {"status": "ok" if ok else "degraded", "version": "milestone 5.2", "checks": checks}
 
 
 # --- Logins ------------------------------------------------------------------
@@ -275,6 +279,11 @@ async def health() -> dict:
 @app.post("/auth/login")
 async def sign_in(payload: LoginIn) -> Session:
     return await run_in_threadpool(auth.login, payload.username, payload.password)
+
+
+@app.get("/auth/me")
+async def who_am_i(user: SignedInUser, request: Request) -> Session:
+    return await run_in_threadpool(auth.resume, user, _token(request))
 
 
 @app.get("/auth/clinics")
@@ -294,10 +303,39 @@ async def new_password(payload: PasswordIn, user: SignedInUser, request: Request
     return user.model_copy(update={"must_change_password": False, "demo": False})
 
 
+@app.get("/auth/profile")
+async def my_profile(user: AnyUser) -> Profile:
+    return await run_in_threadpool(auth.get_profile, user)
+
+
+@app.put("/auth/profile")
+async def save_profile(payload: ProfileIn, user: AnyUser) -> Account:
+    return await run_in_threadpool(auth.save_profile, user, payload)
+
+
 @app.post("/auth/logout")
 async def sign_out(user: SignedInUser, request: Request) -> dict:
     await run_in_threadpool(auth.logout, _token(request))
     return {"signed_out": True}
+
+
+# --- The bell ----------------------------------------------------------------
+
+@app.get("/notifications")
+async def my_notifications(user: AnyUser) -> list[Notification]:
+    return await run_in_threadpool(notifications.list_notifications, user)
+
+
+@app.post("/notifications/seen")
+async def notifications_seen(payload: SeenIn, user: AnyUser) -> dict:
+    await run_in_threadpool(notifications.mark_seen, user, payload.until)
+    return {"seen": True}
+
+
+@app.post("/notifications/clear")
+async def clear_notifications(payload: SeenIn, user: AnyUser) -> dict:
+    await run_in_threadpool(notifications.clear, user, payload.until)
+    return {"cleared": True}
 
 
 # --- Patients ----------------------------------------------------------------
@@ -474,7 +512,9 @@ async def create_doctor(payload: DoctorIn, _: AdminUser) -> Doctor:
 
 @app.put("/doctors/{doctor_id}")
 async def edit_doctor(doctor_id: str, payload: DoctorIn, _: AdminUser) -> Doctor:
-    return await run_in_threadpool(clinic.update_doctor, doctor_id, payload)
+    doctor = await run_in_threadpool(clinic.update_doctor, doctor_id, payload)
+    await run_in_threadpool(auth.doctor_renamed, doctor_id, doctor.name)
+    return doctor
 
 
 @app.put("/doctors/{doctor_id}/active/{active}")

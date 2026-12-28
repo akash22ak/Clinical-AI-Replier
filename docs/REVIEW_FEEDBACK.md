@@ -159,3 +159,15 @@ else is green and the user confirms.
 | Multiple clinics | DONE. One database per clinic |
 | External EHR | DONE. FHIR R4, read only, with a demo server |
 | Deployment | DONE in `docker-compose.yml`; not run yet, as Docker isn't on the development computer |
+
+## Milestone 5 user feedback (29 Dec 2026, version 5.1)
+
+- **Profile menu with only "Change password", in a pop-up.** DONE. *Sign out* moved next to it.
+- **Bell with notifications for all roles.** DONE. `app/notifications.py`.
+- **Stay signed in after a page refresh.** DONE. Session cookie; `GET /auth/me` checks it.
+
+## Version 5.1 user feedback (29 Dec 2026, version 5.2)
+
+- **One profile icon with a drop-down: Hi name, Edit profile, Change password, Log out.** DONE. Replaces the 5.1 menu.
+- **Small bell: the latest 4, with "Show all" and "Clear".** DONE, for all roles.
+- Found on the way: a pop-up opened soon after another was closed could stay invisible, on every page. FIXED (`ui.dialog`).

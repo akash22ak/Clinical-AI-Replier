@@ -15,7 +15,7 @@ import threading
 import uuid
 from datetime import timedelta
 
-from app.clinic import doctor_queue_counts, fail_to_hitl, finish_interrupted_offers
+from app.clinic import fail_to_hitl, finish_interrupted_offers, queue_items
 from app.config import get_settings
 from app.data import Message, MessageStatus, SystemStatus, WorkerView, utcnow
 from app.functions import (
@@ -140,11 +140,11 @@ def system_status() -> SystemStatus:
     for d in done:
         for name, took in (d.get("timings") or {}).items():
             steps.setdefault(name, []).append(took)
-    with_doctors, overdue = doctor_queue_counts()
+    queue = queue_items()
     return SystemStatus(
         waiting_for_ai=len(waiting),
         longest_wait_seconds=max(((now - d["created_at"]).total_seconds() for d in waiting), default=0),
-        with_doctors=with_doctors, overdue=overdue, processed_today=len(done),
+        with_doctors=len(queue), overdue=sum(i.overdue for i in queue), processed_today=len(done),
         answered_by_ai=sum(d.get("resolved_by") == "AUTO" for d in done),
         average_seconds=round(sum(seconds) / len(seconds), 1) if seconds else None,
         step_seconds={n: round(sum(t) / len(t), 1) for n, t in steps.items()}, workers=live_workers())

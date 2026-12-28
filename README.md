@@ -43,7 +43,7 @@ The same steps work from any earlier milestone. Close the backend and
 both screens, and keep MongoDB and Ollama running. Then, in the project folder:
 
 ```bat
-tar -xf "path\to\milestone5-changes.zip"
+tar -xf "path\to\milestone5.2-changes.zip"
 .venv\Scripts\activate
 python -m app.seed
 python -m app.rag.retriever
@@ -82,7 +82,7 @@ that stops it.
 
 Open the health check first. It says exactly what is missing
 (MongoDB, doctors, Ollama, a model, the search index or the worker), and must show
-`"version": "milestone 5"`.
+`"version": "milestone 5.2"`.
 
 The first message is slow because Ollama loads the models. Without a GPU,
 expect each reply to take minutes.
@@ -111,7 +111,23 @@ prints a new one. To choose it yourself, set `DEMO_PASSWORD` in `.env` first.
 - **Doctors and admins** get a login from an admin (*Logins*, then ➕). The password is shown once, and they
   must choose their own when they first sign in. `ALLOW_REGISTRATION=false` makes this the only way for patients too.
 - Five wrong passwords lock a login for 15 minutes. An admin can unlock it with *New password*.
-- You are signed out after 12 hours (`SESSION_HOURS`), and when you reload the page.
+- Reloading the page keeps you signed in, with a cookie. You are signed out with *Log out*, after 12 hours
+  (`SESSION_HOURS`), or when the browser is closed (unless it is set to restore its tabs).
+- The profile icon at the top right opens a menu: *Edit profile*, *Change password*, *Log out*.
+  - Patients can change their name, email and phone; doctors their name and the text patients see; admins their name.
+  - A date of birth or a department can't be changed there: health records and message routing depend on them.
+
+### Notifications
+
+The bell next to it shows how many notifications are new. Press it for the latest four. *Show all* opens the list
+of the last 14 days (30 at most), *Clear* empties it. Clearing never removes a message from a doctor's queue.
+
+| Patients | Doctors | Admins |
+|---|---|---|
+| A reply, a booking result, an emergency notice, a reminder the day before an appointment | A new, handed-over, escalated or overdue message; an appointment booked, moved, cancelled or declined | A new patient, a locked login, an overdue message, the AI being slow or off |
+
+They are shown on the page only, not sent by email or SMS. A doctor's notification about a message goes away
+once the message is answered.
 
 ## Clinic hours
 
@@ -388,5 +404,6 @@ fetch_context + deidentify -> classify and rewrite
 | `app/auth.py` | Logins, sessions, accounts, activity log |
 | `app/worker.py` | Takes waiting messages through the AI; system numbers |
 | `app/ehr.py` | External health records (FHIR), and the demo system |
-| `app/ui.py` | Signing in, for both screens |
+| `app/notifications.py` | What the bell shows |
+| `app/ui.py` | Signing in, the bell and the profile menu, for both screens |
 | `streamlit_patient.py`, `streamlit_doctor.py` | Screens |

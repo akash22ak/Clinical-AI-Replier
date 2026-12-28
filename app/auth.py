@@ -16,17 +16,20 @@ from typing import Optional
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
-from app.clinic import ClinicRuleError, NotFoundError, get_doctor, list_doctors
+from app.clinic import ClinicRuleError, NotFoundError, get_doctor, list_departments, list_doctors, update_doctor
 from app.config import get_settings
 from app.data import (
     Account,
     AccountIn,
     AccountList,
     Activity,
+    DoctorIn,
     NewPassword,
     PasswordIn,
     PatientIn,
     Person,
+    Profile,
+    ProfileIn,
     RegisterIn,
     Role,
     Session,
@@ -43,6 +46,7 @@ from app.functions import (
     get_patient,
     list_clinics,
     list_patients,
+    set_patient_details,
     use_clinic,
 )
 
@@ -94,7 +98,7 @@ def _check_new(username: str, password: str) -> None:
         raise ClinicRuleError("The password must not contain the username.")
 
 
-def _count_attempt(key: str, limit: int, period: timedelta) -> None:
+def _count_attempt(key: str, limit: int, period: timedelta) -> int:
     """Counted before the password is checked, so guessing in parallel doesn't help."""
     now, attempts = utcnow(), _shared("login_attempts")
     attempts.delete_one({"username": key, "until": {"$lt": now}})
@@ -107,6 +111,7 @@ def _count_attempt(key: str, limit: int, period: timedelta) -> None:
     if doc and doc["count"] > limit:
         minutes = max(int((doc["until"] - now).total_seconds() // 60) + 1, 1)
         raise TooManyAttempts(f"Too many attempts. Please try again in {minutes} minutes.")
+    return doc["count"] if doc else 1
 
 
 # --- Sessions ----------------------------------------------------------------
@@ -136,13 +141,15 @@ def _start_session(user: User) -> Session:
 
 def login(username: str, password: str) -> Session:
     username = username.strip().lower()
-    _count_attempt(username, MAX_ATTEMPTS, LOCKED_FOR)
+    tries = _count_attempt(username, MAX_ATTEMPTS, LOCKED_FOR)
     user = _user(username)
     correct = _matches(password, user.password_hash if user else _nobody())
     ok = bool(user and user.active and correct)
     if user:
         with use_clinic(user.clinic_id):
             record(user, "signed in", ok=ok)
+            if not ok and tries == MAX_ATTEMPTS:
+                record(user, "was locked out", ok=False)
     if not ok:
         raise NotSignedIn("Wrong username or password.")
     _shared("login_attempts").delete_one({"username": username})
@@ -153,6 +160,11 @@ def find_session(token: str) -> Optional[Account]:
     doc = _shared("sessions").find_one({"token_hash": _token_hash(token), "expires_at": {"$gt": utcnow()}})
     user = _user(doc["username"]) if doc else None
     return Account(**user.model_dump()) if user and user.active else None
+
+
+def resume(account: Account, token: str) -> Session:
+    """The same session again, after the page was reloaded."""
+    return Session(token=token, user=account, clinic_name=_clinic_name(account.clinic_id))
 
 
 def logout(token: str) -> None:
@@ -175,6 +187,37 @@ def change_password(account: Account, payload: PasswordIn, token: str) -> None:
         raise ClinicRuleError("Please choose a different password.")
     _check_new(account.username, payload.new_password)
     _set_password(account.username, payload.new_password, must_change=False, keep_token=token)
+
+
+# --- Profile -----------------------------------------------------------------
+
+def get_profile(account: Account) -> Profile:
+    if account.role == Role.PATIENT:
+        p = get_patient(account.person_id)
+        return Profile(name=p.name, email=p.email, phone=p.phone, dob=p.dob)
+    if account.role == Role.DOCTOR:
+        d = get_doctor(account.person_id)
+        department = next((x.name for x in list_departments() if x.department_id == d.department_id), "")
+        return Profile(name=d.name, about=d.profile, department_name=department)
+    return Profile(name=account.name)
+
+
+def save_profile(account: Account, payload: ProfileIn) -> Account:
+    name = payload.name
+    if account.role == Role.PATIENT:
+        set_patient_details(account.person_id, name, payload.email, payload.phone)
+    elif account.role == Role.DOCTOR:
+        department_id = get_doctor(account.person_id).department_id
+        name = update_doctor(
+            account.person_id, DoctorIn(name=name, department_id=department_id, profile=payload.about)).name
+    _shared("users").update_one({"username": account.username}, {"$set": {"name": name}})
+    return account.model_copy(update={"name": name})
+
+
+def doctor_renamed(doctor_id: str, name: str) -> None:
+    """The login keeps its own copy of the name, for the top of the page and the activity log."""
+    _shared("users").update_one(
+        {"clinic_id": current_clinic(), "role": Role.DOCTOR.value, "person_id": doctor_id}, {"$set": {"name": name}})
 
 
 # --- Accounts ----------------------------------------------------------------
@@ -242,7 +285,7 @@ def _own_user(username: str) -> User:
 def reset_password(admin: Account, username: str) -> NewPassword:
     _own_user(username)
     if username == admin.username:  # it would sign them out before they can read it
-        raise ClinicRuleError("To change your own password, use the menu with your name.")
+        raise ClinicRuleError("To change your own password, use the profile menu.")
     password = secrets.token_urlsafe(9)
     _set_password(username, password, must_change=True)
     _shared("login_attempts").delete_one({"username": username})

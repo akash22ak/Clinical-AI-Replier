@@ -2,11 +2,21 @@
 All schemas and enums: the single source of truth for data shapes. API, DB
 layer and graph import from here rather than passing ad-hoc dicts around.
 """
+import re
 from datetime import date, datetime, timezone
 from enum import StrEnum
 from typing import Annotated, Optional
 
-from pydantic import BaseModel, EmailStr, Field, StringConstraints, model_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    EmailStr,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from app.config import get_settings
 
@@ -99,6 +109,16 @@ class Sender(StrEnum):
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 
 
+def _only_a_name(name: str) -> str:
+    """Names are shown to other people, and the screens read Markdown: a "name" could load a picture from anywhere."""
+    if re.search(r"[<>\[\]*_`#$~|:@/\\{}]", name):
+        raise ValueError("please use only letters, spaces, dots, hyphens and apostrophes in the name")
+    return name
+
+
+PersonName = Annotated[ShortText, AfterValidator(_only_a_name)]
+
+
 class Department(BaseModel):
     department_id: str  # readable slug, e.g. "dermatology": small models copy it reliably
     name: ShortText
@@ -150,7 +170,7 @@ class Patient(BaseModel):
 
 
 class PatientIn(BaseModel):
-    name: ShortText
+    name: PersonName
     dob: date
 
     @model_validator(mode="after")
@@ -164,6 +184,8 @@ class PatientStaffView(BaseModel):
     patient_id: str
     name: str
     dob: str
+    email: Optional[str] = None
+    phone: Optional[str] = None
     ehr_id: Optional[str] = None
 
 
@@ -449,7 +471,7 @@ class DepartmentIn(BaseModel):
 
 
 class DoctorIn(BaseModel):
-    name: ShortText
+    name: PersonName
     department_id: str
     profile: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] = ""
 
@@ -534,6 +556,8 @@ class Account(BaseModel):
     must_change_password: bool = False
     demo: bool = False  # made by app.seed, with the printed password
     last_login_at: Optional[datetime] = None
+    notifications_seen_at: Optional[datetime] = None
+    notifications_cleared_at: Optional[datetime] = None
 
 
 class User(Account):
@@ -556,6 +580,39 @@ class PasswordIn(BaseModel):
     new_password: str = Field(max_length=200)
 
 
+class Profile(BaseModel):
+    """What "Edit profile" shows. Only the parts that exist for this role are filled in."""
+    name: str
+    email: Optional[str] = None
+    phone: Optional[str] = None
+    dob: Optional[str] = None
+    about: Optional[str] = None
+    department_name: Optional[str] = None
+
+
+class ProfileIn(BaseModel):
+    """
+    Not the date of birth (health records are matched by it) and not the
+    department (messages are routed by it): only an admin decides those.
+    """
+    name: PersonName
+    email: Optional[EmailStr] = None
+    phone: Optional[str] = Field(default=None, max_length=30)
+    about: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] = ""
+
+    @field_validator("email", "phone", mode="before")
+    @classmethod
+    def _empty_is_none(cls, value):
+        return (value.strip() or None) if isinstance(value, str) else value
+
+    @field_validator("phone")
+    @classmethod
+    def _looks_like_a_phone(cls, value: Optional[str]) -> Optional[str]:
+        if value and not (re.fullmatch(r"\+?[\d ()-]+", value) and 6 <= len(re.sub(r"\D", "", value)) <= 15):
+            raise ValueError("please check the phone number")
+        return value
+
+
 class AccountIn(BaseModel):
     role: Role
     username: Username
@@ -567,6 +624,16 @@ class Session(BaseModel):
     token: str
     user: Account
     clinic_name: str
+
+
+class Notification(BaseModel):
+    at: datetime
+    text: str
+    unread: bool = False
+
+
+class SeenIn(BaseModel):
+    until: AwareDatetime
 
 
 class NewPassword(BaseModel):

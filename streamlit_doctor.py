@@ -11,7 +11,7 @@ from datetime import date, datetime
 import requests
 import streamlit as st
 
-from app.ui import call, explain, fetch, local, require_login, settings, show_failure
+from app.ui import call, dialog, explain, fetch, local, require_login, settings, show_failure
 
 st.set_page_config(page_title="Clinic Staff", page_icon="👩‍⚕️", layout="wide")
 # st.text shows messages exactly as typed (no Markdown), but doesn't wrap by itself.
@@ -128,7 +128,7 @@ def submit(message_id: str, text: str) -> None:
     st.rerun()
 
 
-@st.dialog("Reject the draft")
+@dialog("Reject the draft")
 def reject_dialog(mid: str) -> None:
     st.caption("The draft is thrown away. The message stays here until you write an answer.")
     with st.form(f"reject_{mid}", border=False):
@@ -139,7 +139,7 @@ def reject_dialog(mid: str) -> None:
                  json={"reason": f"{why}: {note.strip()}" if note.strip() else why})
 
 
-@st.dialog("Escalate this message")
+@dialog("Escalate this message")
 def escalate_dialog(mid: str) -> None:
     st.caption("It becomes urgent: first in the queue of every doctor in the same department, until one of them "
                "answers it. If no colleague is there today, every doctor sees it.")
@@ -154,7 +154,7 @@ def escalate_dialog(mid: str) -> None:
                 st.error("Please say why, so your colleagues understand.")
 
 
-@st.dialog("Hand over to a colleague")
+@dialog("Hand over to a colleague")
 def assign_dialog(m: dict) -> None:
     names = {d["department_id"]: d["name"] for d in departments}
     others = {i: f"{d['name']} ({names.get(d['department_id'], '?')})" for i, d in active.items()
@@ -346,7 +346,7 @@ def appointments_tab() -> None:
         st.caption("None.")
 
 
-@st.dialog("Apply for leave")
+@dialog("Apply for leave")
 def leave_dialog(doctor_id: str) -> None:
     with st.form(f"leave_{doctor_id}", border=False):
         first = st.date_input("First day", value=date.today())
@@ -400,7 +400,7 @@ def doctor_form(old: dict | None = None) -> None:
 
 
 def doctors_tab() -> None:
-    list_header("Doctors", "Add a doctor", st.dialog("Add a doctor")(doctor_form))
+    list_header("Doctors", "Add a doctor", dialog("Add a doctor")(doctor_form))
     names = {d["department_id"]: d["name"] for d in departments}
     for d in all_doctors:
         i, state = d["doctor_id"], "" if d["active"] else " · inactive"
@@ -408,12 +408,12 @@ def doctors_tab() -> None:
             f"**{d['name']}** ({i}) · {names.get(d['department_id'], '?')}{state}", d["profile"],
             **{f"edit_{i}": "Edit", f"active_{i}": "Deactivate" if d["active"] else "Activate"})
         if pressed == f"edit_{i}":
-            st.dialog("Edit doctor")(doctor_form)(d)
+            dialog("Edit doctor")(doctor_form)(d)
         elif pressed:
             save("Saved.", "PUT", f"/doctors/{i}/active/{str(not d['active']).lower()}")
 
 
-@st.dialog("Add a department")
+@dialog("Add a department")
 def department_dialog() -> None:
     with st.form("department", border=False):
         name = st.text_input("Name", placeholder="e.g. Eye Care")
@@ -467,7 +467,7 @@ def rules_tab() -> None:
 
 # --- Patients and logins -----------------------------------------------------
 
-@st.dialog("Add a patient")
+@dialog("Add a patient")
 def patient_dialog() -> None:
     with st.form("patient", border=False):
         name = st.text_input("Full name", max_chars=80)
@@ -480,7 +480,7 @@ def patient_dialog() -> None:
                 st.error("Please fill in both.")
 
 
-@st.dialog("Health record")
+@dialog("Health record")
 def link_dialog(p: dict) -> None:
     st.caption("The patient's ID in the external health record system. It is linked only if the name and "
                "date of birth match. Leave it empty to remove the link.")
@@ -493,8 +493,8 @@ def link_dialog(p: dict) -> None:
 def patients_tab() -> None:
     list_header("Patients", "Add a patient", patient_dialog)
     for p in call("GET", "/patients"):
-        linked = f"Health record: {p['ehr_id']}" if p["ehr_id"] else ""
-        if list_item(f"**{p['name']}** ({p['patient_id']}) · born {p['dob']}", linked,
+        detail = " · ".join(filter(None, (p["phone"], p["email"], p["ehr_id"] and f"Health record: {p['ehr_id']}")))
+        if list_item(f"**{p['name']}** ({p['patient_id']}) · born {p['dob']}", detail,
                      **{f"link_{p['patient_id']}": "Health record"}):
             link_dialog(p)
 
@@ -514,7 +514,7 @@ def new_login(path: str, **kwargs) -> None:
     st.rerun()
 
 
-@st.dialog("Create a login")
+@dialog("Create a login")
 def login_dialog(people: list[dict]) -> None:
     names = {p["person_id"]: f"{p['name']} ({ROLES[p['role']]} {p['person_id']})" for p in people}
     who = st.selectbox("For", [*names, None], format_func=lambda i: names.get(i, "A new admin"))
@@ -535,7 +535,7 @@ def logins_tab() -> None:
         name, state = a["username"], "" if a["active"] else " · switched off"
         seen = f"last signed in {local(a['last_login_at']):%d %b %Y, %H:%M}" if a["last_login_at"] else "never signed in"
         person = f" {a['person_id']}" if a["person_id"] else ""
-        buttons = {} if name == user["username"] else {  # their own password is in the menu with their name
+        buttons = {} if name == user["username"] else {  # their own password is in the profile menu
             f"reset_{name}": "New password", f"switch_{name}": "Switch off" if a["active"] else "Switch on"}
         pressed = list_item(f"**{name}** · {a['name']} · {ROLES[a['role']]}{person}{state}", seen, **buttons)
         if pressed == f"reset_{name}":

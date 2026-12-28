@@ -244,6 +244,11 @@ def set_patient_preference(
     }})
 
 
+def set_patient_details(patient_id: str, name: str, email: Optional[str], phone: Optional[str]) -> None:
+    _col("patients").update_one(
+        {"patient_id": patient_id}, {"$set": {"name": name, "email": email, "phone": phone}})
+
+
 # --- Files a patient sent ----------------------------------------------------
 
 class FileError(ValueError):

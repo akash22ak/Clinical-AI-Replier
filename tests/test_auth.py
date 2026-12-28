@@ -9,10 +9,10 @@ import requests
 from fastapi.testclient import TestClient
 from streamlit.testing.v1 import AppTest
 
-from app import api, auth, clinic, ehr, functions, llm, seed, worker
-from app.data import AccountIn, Clinic, HealthRecord, Message, MessageStatus, PasswordIn, Role, utcnow
+from app import api, auth, clinic, ehr, functions, llm, notifications, seed, ui, worker
+from app.data import AppointmentAction, Clinic, HealthRecord, Message, MessageStatus, PasswordIn, utcnow
 from app.rag import retriever
-from tests.test_api import Client, button, client, screen, screens, waiting  # noqa: F401  (fixtures too)
+from tests.test_api import button, client, make_offer, respond, screen, screens, waiting  # noqa: F401  (fixtures too)
 
 PASSWORD = "demo-password"
 
@@ -54,7 +54,9 @@ def test_wrong_passwords_lock_the_login_for_a_while(client, db):
     assert sign_in(client, "p001").status_code == 429 and sign_in(client, "p002").status_code == 200
     db["login_attempts"].update_many({}, {"$set": {"until": utcnow() - timedelta(seconds=1)}})
     assert sign_in(client, "p001").status_code == 200
-    assert [a.ok for a in auth.list_activity() if a.username == "p001"] == [True] + [False] * 5
+    log = [a for a in auth.list_activity() if a.username == "p001"]
+    assert [a.ok for a in log if a.action == "signed in"] == [True] + [False] * 5
+    assert [a.action for a in log].count("was locked out") == 1
 
 
 def test_changing_the_password(client):
@@ -125,7 +127,9 @@ DOCTOR = {"GET /doctor/queue", "GET /doctor/answered", "GET /doctor/health-recor
           "POST /doctor/assign/{message_id}"}
 STAFF = {"GET /doctors/all", "POST /doctors/{doctor_id}/time-off", "GET /doctors/{doctor_id}/appointments",
          "DELETE /doctors/{doctor_id}/time-off/{time_off_id}"}
-EVERYONE = {"GET /files/{file_id}", "GET /departments", "GET /doctors", "POST /auth/password", "POST /auth/logout"}
+EVERYONE = {"GET /files/{file_id}", "GET /departments", "GET /doctors", "POST /auth/password", "POST /auth/logout",
+            "GET /auth/me", "GET /notifications", "POST /notifications/seen",
+            "POST /notifications/clear", "GET /auth/profile", "PUT /auth/profile"}
 
 
 @pytest.mark.parametrize("method,path", [r for r in ROUTES if r[1] not in PUBLIC])
@@ -363,7 +367,7 @@ def test_signing_in_and_out_on_the_page(screens):
     fill(at, Username="p001", Password=PASSWORD)
     button(at, "Sign in").click().run()
     assert not at.exception and at.chat_input and any("Patient ID P001" in m.value for m in at.markdown)
-    button(at, "Sign out").click().run()
+    button(at, "Log out").click().run()
     assert not at.exception and not at.chat_input and "token" not in at.session_state
 
 
@@ -397,8 +401,8 @@ def test_a_new_login_must_choose_a_password(screens):
     button(at, "Sign in").click().run()
     assert not at.tabs and "own password" in at.info[0].value
     fill(at, Current_password=made.password, New_password="my-own-words", New_password_again="my-own-words")
-    button(at, "Change password").click().run()
-    assert not at.exception and at.tabs and "Password changed" in at.success[0].value
+    button(at, "Save password").click().run()
+    assert not at.exception and at.tabs and "Password changed" in at.toast[0].value
 
 
 def test_admin_screen_shows_a_new_password_once(screens):
@@ -429,3 +433,213 @@ def test_admin_checks_the_connections_on_request(screens, monkeypatch):
     assert not asked and any("No worker is running" in e.value for e in at.error)
     button(at, "Check all connections").click().run()
     assert not at.exception and asked and any(e.value == "ollama: unreachable" for e in at.error)
+
+
+# --- the bell ----------------------------------------------------------------
+
+def news(who, only_new=True):
+    return [n.text for n in notifications.list_notifications(auth._user(who)) if n.unread or not only_new]
+
+
+def test_what_a_patient_is_told(client, db):
+    waiting("M1", assigned_doctor_id="D001", assigned_doctor_name="Dr. Anil Sharma", risk="LOW", proposal=make_offer())
+    assert news("p001") == []  # nothing about drafts or offers the doctor hasn't approved
+    respond(client)
+    client.by("p001").post("/messages/M1/proposal", json={"accept": True})
+    booked, answered = news("p001")
+    assert booked.startswith("Booked: ") and answered == "Dr. Anil Sharma answered “x”" and news("p002") == []
+    # The day before the appointment. Not if it was booked only then.
+    a = db["appointments"].find_one({})
+    soon = {"start": utcnow() + timedelta(hours=5), "end": utcnow() + timedelta(hours=6)}
+    db["appointments"].update_one({}, {"$set": soon})
+    assert not any(t.startswith("Reminder") for t in news("p001"))
+    db["appointments"].update_one({}, {"$set": {"history.0.at": utcnow() - timedelta(days=3)}})
+    assert any(t.startswith("Reminder: ") and "Dr. " in t for t in news("p001")) and a
+
+
+def test_what_a_doctor_is_told(client, db):
+    now = utcnow()
+    waiting("M1", assigned_doctor_id="D001", risk="LOW", intent="GENERAL_QUERY")
+    assert news("d001") == ["New message from P001"] and news("d002") == []
+    client.by("d001").post("/doctor/assign/M1", json={"to_doctor_id": "D002"})
+    assert news("d001") == [] and news("d002") == ["Dr. Anil Sharma handed you a message from P001"]
+    client.by("d002").post("/doctor/escalate/M1", json={"reason": "private remark"})
+    assert news("d001") == ["Dr. Meera Iyer escalated a message from P001"] and news("d005") == []
+    assert news("d002") == ["Dr. Anil Sharma handed you a message from P001"]  # not about their own click
+    db["messages"].update_one({}, {"$set": {"review_history.1.at": now - timedelta(hours=1)}})
+    assert news("d002") == ["Overdue: the message from P001"]
+    respond(client, doctor="D002")
+    assert news("d002") == []  # done
+
+
+def test_a_doctor_is_told_about_bookings(client):
+    for mid, accept in (("M1", True), ("M2", False)):
+        waiting(mid, risk="LOW", assigned_doctor_id="D001", proposal=make_offer(doctor_ids=["D001"], department_id=None))
+        respond(client, mid)
+        client.by("p001").post(f"/messages/{mid}/proposal", json={"accept": accept})
+    declined, booked = news("d001")
+    assert booked.startswith("P001 booked ") and declined == "P001 declined the appointment you sent" and news("d002") == []
+    offer = make_offer(AppointmentAction.CANCEL, department_id=None)
+    waiting("M3", proposal=offer, status=MessageStatus.AUTO_SENT)
+    client.by("p001").post("/messages/M3/proposal", json={"accept": True})
+    assert news("d001")[0].startswith("P001 cancelled ")
+
+
+def test_what_an_admin_is_told(client, db):
+    client.post("/auth/register", json={
+        "clinic_id": "main", "name": "New One", "dob": "2000-01-01", "username": "newone", "password": "long-enough"})
+    for _ in range(7):
+        sign_in(client, "d001", "wrong")
+    waiting("M1", created_at=utcnow() - timedelta(days=9), assigned_doctor_name="Dr. Anil Sharma")
+    pending("M2", 20)
+    found = news("admin", only_new=False)
+    assert sorted(found) == sorted([
+        "New patient registered: New One (P004)", "Login d001 was locked after too many wrong passwords",
+        "Overdue: a message for Dr. Anil Sharma",
+        "The AI is slow or not running: 1 waiting for over 15 minutes. See System."])
+
+
+def test_seen_means_seen_and_later_news_stays_new(client):
+    waiting("M1", status=MessageStatus.AUTO_SENT)
+    p = client.by("p001")
+    first, = p.get("/notifications").json()
+    assert first["unread"]
+    waiting("M2", status=MessageStatus.AUTO_SENT)  # arrives while the list is open
+    p.post("/notifications/seen", json={"until": first["at"]})
+    assert [n["unread"] for n in client.by("p001").get("/notifications").json()] == [True, False]  # on every device
+    p.post("/notifications/seen", json={"until": "2999-01-01T00:00:00Z"})
+    p.post("/notifications/seen", json={"until": "2000-01-01T00:00:00Z"})
+    assert news("p001") == []
+    assert notifications._shared("users").find_one({"username": "p001"})["notifications_seen_at"] <= utcnow()
+
+
+def test_clearing_the_list(client, db):
+    waiting("M1", assigned_doctor_id="D001", risk="LOW", intent="GENERAL_QUERY")
+    d = client.by("d001")
+    first, = d.get("/notifications").json()
+    waiting("M2", assigned_doctor_id="D001", risk="LOW", intent="GENERAL_QUERY")  # arrives while the list is open
+    d.post("/notifications/clear", json={"until": first["at"]})
+    assert len(d.get("/notifications").json()) == 1
+    d.post("/notifications/clear", json={"until": "2999-01-01T00:00:00Z"})
+    assert d.get("/notifications").json() == [] and len(d.get("/doctor/queue").json()) == 2  # still to be answered
+    # Overdue is news again.
+    db["messages"].update_one({"message_id": "M1"}, {"$set": {"created_at": utcnow() - timedelta(days=9)}})
+    db["users"].update_one({"username": "d001"}, {"$set": {"notifications_cleared_at": utcnow() - timedelta(days=8, hours=23)}})
+    assert "Overdue: the message from P001" in [n["text"] for n in d.get("/notifications").json()]
+
+
+def bell_label(at):
+    return next(p.proto.popover.label for p in at.get("popover") if "notifications" in p.proto.popover.label)
+
+
+@pytest.mark.parametrize("username", ["p001", "d001", "admin"])
+def test_the_bell_on_every_page(screens, username):
+    waiting("M1", risk="HIGH", created_at=utcnow() - timedelta(hours=1))
+    waiting("M2", status=MessageStatus.AUTO_SENT)
+    at = screen(username)
+    assert not at.exception and "**1**" in bell_label(at)
+    at.button(key="bell_seen").click().run()  # the script in the list presses it
+    assert not at.exception and "**" not in bell_label(at)
+    assert any("**New**" in c.value for c in at.caption)  # still marked while it is open
+    button(at, "Clear").click().run()
+    assert not at.exception and "No notifications." in [c.value for c in at.caption] and button(at, "Show all").disabled
+
+
+def test_the_bell_shows_four_and_the_window_all(screens):
+    for n in range(6):
+        waiting(f"M{n}", status=MessageStatus.AUTO_SENT)
+    at = screen("p001")
+    answers = lambda: sum("The clinic answered" in t.value for t in at.text)
+    assert "**6**" in bell_label(at) and answers() == 4
+    button(at, "Show all").click().run()
+    assert not at.exception and answers() == 4 + 6
+
+
+# --- profile menu, and staying signed in -------------------------------------
+
+@pytest.mark.parametrize("username", ["p001", "admin"])
+def test_the_profile_menu_opens_the_password_window(screens, username):
+    at = screen(username)
+    fields = lambda: [t.label for t in at.text_input if t.label == "Current password"]
+    assert fields() == []
+    button(at, "Change password").click().run()
+    assert not at.exception and fields()
+
+
+def test_editing_the_profile(client, db):
+    p, d, a = (client.by(u) for u in ("p001", "d001", "admin"))
+    save = lambda who, **fields: who.put("/auth/profile", json={"name": "New Name", **fields})
+    assert save(p, email="new@example.com", phone="+91 98765-43210", dob="1950-01-01").json()["name"] == "New Name"
+    mine = p.get("/auth/profile").json()
+    assert (mine["name"], mine["email"], mine["phone"]) == ("New Name", "new@example.com", "+91 98765-43210")
+    assert mine["dob"] == "1995-04-10"  # only the clinic can change it
+    assert [x["phone"] for x in a.get("/patients").json() if x["patient_id"] == "P001"] == ["+91 98765-43210"]
+    save(p, email="", phone=" ")
+    assert p.get("/auth/profile").json()["email"] is None
+
+    before = d.get("/auth/profile").json()
+    assert before["department_name"] == "General Medicine"
+    assert save(d, about="Diabetes care", department_id="dermatology").json()["name"] == "Dr. New Name"
+    doctor = next(x for x in client.by("p002").get("/doctors").json() if x["doctor_id"] == "D001")
+    assert (doctor["name"], doctor["profile"], doctor["department_id"]) == ("Dr. New Name", "Diabetes care", "general-medicine")
+    assert save(d, name="Kavya Rao").status_code == 409  # patients pick doctors by name
+
+    assert save(a, name="Front Desk").json()["name"] == "Front Desk"
+    assert client.by("admin").get("/auth/me").json()["user"]["name"] == "Front Desk"
+    # An admin renaming a doctor changes the name on that doctor's own page too.
+    a.put("/doctors/D001", json={"name": "Anil Sharma", "department_id": "general-medicine"})
+    assert client.by("d001").get("/auth/me").json()["user"]["name"] == "Dr. Anil Sharma"
+    assert "changed the profile" in [x.action for x in auth.list_activity()]
+
+
+@pytest.mark.parametrize("fields", [
+    {"name": " "}, {"name": "![x](http://evil.example/a.png)"}, {"name": "<b>Bold</b>"}, {"name": "x" * 81},
+    {"email": "nobody"}, {"phone": "call me"}, {"phone": "12"}, {"about": "x" * 301}])
+def test_a_wrong_profile_is_refused(client, fields):
+    p = client.by("p001")
+    assert p.put("/auth/profile", json={"name": "Fine Name", **fields}).status_code == 422
+    assert p.get("/auth/profile").json()["name"] == "John Doe"
+
+
+@pytest.mark.parametrize("username,label,shown", [
+    ("p001", "Phone", "Phone"), ("d001", "About you (patients see this)", None), ("admin", "Name", None)])
+def test_the_profile_window(screens, monkeypatch, username, label, shown):
+    at = screen(username)
+    assert any(m.value.startswith("**Hi ") for m in at.markdown)
+    button(at, "Edit profile").click().run()
+    fields = [f.label for f in (*at.text_input, *at.text_area)]
+    assert not at.exception and label in fields and ("Phone" in fields) == bool(shown)
+    # AppTest reruns the whole page instead of only the window, so the window must be asked for again.
+    monkeypatch.setattr(ui, "_profile_menu", lambda user, only_leave: "Edit profile")
+    fill(at.run(), Name="Sam O'Neil")
+    button(at, "Save profile").click().run()
+    assert not at.exception and at.toast[0].value == "Profile saved."
+    assert at.session_state["user"]["name"].endswith("Sam O'Neil")
+
+
+def reloaded(page, monkeypatch, **cookies):
+    monkeypatch.setattr(ui, "_browser_cookies", lambda: cookies)
+    return AppTest.from_file(f"streamlit_{page}.py", default_timeout=30).run()
+
+
+def test_a_reload_keeps_the_login(screens, client, monkeypatch):
+    monkeypatch.setattr(requests, "get", lambda url, **k: requests.request("GET", url, **k))
+    patient, admin = client.by("p001"), client.by("admin")
+    at = reloaded("patient", monkeypatch, clinic_patient=patient.token)
+    assert not at.exception and at.chat_input and at.session_state["user"]["username"] == "p001"
+    at = reloaded("doctor", monkeypatch, clinic_staff=admin.token, clinic_patient=patient.token)
+    assert not at.exception and at.session_state["user"]["username"] == "admin"
+    # The login of one page doesn't open the other one.
+    assert not reloaded("doctor", monkeypatch, clinic_staff=patient.token).tabs
+    # Signed out means signed out, even though this page was loaded with the cookie.
+    at = reloaded("patient", monkeypatch, clinic_patient=patient.token)
+    button(at, "Log out").click().run()
+    assert not at.exception and not at.chat_input and at.session_state["ended"] == patient.token
+    assert not reloaded("patient", monkeypatch, clinic_patient=patient.token).chat_input
+    assert not reloaded("patient", monkeypatch, clinic_patient="guess").chat_input
+
+
+def test_a_reload_while_the_backend_is_away_keeps_the_cookie(screens, client, monkeypatch):
+    monkeypatch.setattr(requests, "get", lambda *a, **k: (_ for _ in ()).throw(requests.ConnectionError()))
+    at = reloaded("patient", monkeypatch, clinic_patient=client.by("p001").token)
+    assert not at.exception and "ended" not in at.session_state

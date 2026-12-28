@@ -591,28 +591,25 @@ def visible_to(item: QueueItem, doctor_id: str, doctors: list[Doctor]) -> bool:
             and department[doctor_id] == department[item.assigned_doctor_id])
 
 
+def queue_items() -> list[QueueItem]:
+    """Everything waiting for a doctor in the whole clinic."""
+    rules, doctors, now = get_review_rules(), list_doctors(include_inactive=True), utcnow()
+    waiting = _col("messages").find({"status": MessageStatus.HITL_PENDING.value}, NO_ID)
+    return [queue_item(Message(**d), rules, doctors, now) for d in waiting]
+
+
 def doctor_queue(doctor_id: str) -> list[QueueItem]:
     """
     Urgent first, then whatever must be answered soonest. Ordering by deadline
     rather than by priority alone means a routine message can't wait forever.
     """
     active_doctor(doctor_id)
-    rules, doctors, now = get_review_rules(), list_doctors(include_inactive=True), utcnow()
-    waiting = _col("messages").find({"status": MessageStatus.HITL_PENDING.value}, NO_ID)
-    items = [queue_item(Message(**d), rules, doctors, now) for d in waiting]
-    return sorted((i for i in items if visible_to(i, doctor_id, doctors)),
+    doctors = list_doctors(include_inactive=True)
+    return sorted((i for i in queue_items() if visible_to(i, doctor_id, doctors)),
                   key=lambda i: (i.priority != Priority.URGENT, i.due_at))
 
 
 # --- What a doctor can do with a waiting message -----------------------------
-
-def doctor_queue_counts() -> tuple[int, int]:
-    """(waiting for a doctor, overdue) in the whole clinic."""
-    rules, doctors = get_review_rules(), list_doctors(include_inactive=True)
-    items = [queue_item(Message(**d), rules, doctors)
-             for d in _col("messages").find({"status": MessageStatus.HITL_PENDING.value}, NO_ID)]
-    return len(items), sum(i.overdue for i in items)
-
 
 def _for_review(message_id: str, doctor_id: str) -> tuple[Message, Doctor]:
     doctor, message = active_doctor(doctor_id), get_message(message_id)

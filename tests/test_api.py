@@ -225,7 +225,7 @@ def test_doctor_screen_survives_a_crashed_message(screens):
     # It moved from the left section to the right one, with the sent answer.
     assert [s.value for s in at.subheader][:2] == ["📥 In queue", "✅ Answered"]
     assert "P001" in next(e.label for e in at.expander if e.label.startswith("✅"))
-    assert "secret draft" in [t.value for t in at.text]
+    assert "secret draft" in shown(at)
 
 
 def test_doctor_screen_handles_already_resolved(screens, monkeypatch):
@@ -253,7 +253,9 @@ def open_offer(**wish):
 
 
 def shown(at):
-    return [t.value for t in at.text]
+    """Without the list under the bell."""
+    bell = [id(t) for menu in at.get("popover") for t in menu.get("text")]
+    return [t.value for t in at.text if id(t) not in bell]
 
 
 def test_patient_screen_books_the_chosen_option(screens, db):
